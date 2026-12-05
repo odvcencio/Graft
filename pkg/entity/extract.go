@@ -19,6 +19,12 @@ var ErrDataFormatSkipped = errors.New("data format file skipped")
 type ExtractOptions struct {
 	// ForceEntities bypasses the data format size denylist and always extracts.
 	ForceEntities bool
+	// DisableSubChunking disables splitting oversized declarations into sub-chunks.
+	DisableSubChunking bool
+	// SubChunkLineThreshold overrides DefaultSubChunkLineThreshold when > 0.
+	SubChunkLineThreshold int
+	// SubChunkByteThreshold overrides DefaultSubChunkByteThreshold when > 0.
+	SubChunkByteThreshold int
 }
 
 // Aliases for the shared node type classification maps.
@@ -31,13 +37,18 @@ var (
 )
 
 type classifiedNode struct {
-	node     *gotreesitter.Node
-	kind     EntityKind
-	start    uint32
-	end      uint32
-	declKind string
-	name     string
-	receiver string
+	node           *gotreesitter.Node
+	kind           EntityKind
+	start          uint32
+	end            uint32
+	declKind       string
+	name           string
+	receiver       string
+	signature      string
+	isSubChunk     bool
+	isSubContainer bool
+	subKind        string
+	subLabel       string
 }
 
 // Extract parses source using tree-sitter and returns an EntityList
@@ -80,8 +91,18 @@ func extractImpl(filename string, source []byte, opts ExtractOptions) (*EntityLi
 	}
 	defer bt.Release()
 
+	return extractFromBoundTree(el, source, bt, opts)
+}
+
+func extractFromBoundTree(el *EntityList, source []byte, bt *gotreesitter.BoundTree, opts ExtractOptions) (*EntityList, error) {
 	root := bt.RootNode()
-	childCount := root.ChildCount()
+	if root != nil && root.HasError() {
+		el.HasSyntaxErrors = true
+	}
+	childCount := 0
+	if root != nil {
+		childCount = root.ChildCount()
+	}
 
 	if childCount == 0 {
 		// Source is non-empty but no children — treat entire source as interstitial.
@@ -144,6 +165,37 @@ func extractImpl(filename string, source []byte, opts ExtractOptions) (*EntityLi
 				continue
 			}
 		}
+		if kind == KindDeclaration && !isContainerDeclaration(bt.NodeType(child)) && shouldSubChunkDeclaration(child, opts) {
+			subs := collectSubDeclarationChunks(bt, child, child.StartByte())
+			if len(subs) >= 2 {
+				name, receiver := extractNameAndReceiver(bt, child)
+				fullSig := declarationSignature(source[child.StartByte():child.EndByte()])
+				nodes = append(nodes, classifiedNode{
+					kind:           KindDeclaration,
+					start:          child.StartByte(),
+					end:            subs[0].start,
+					declKind:       bt.NodeType(child),
+					name:           name,
+					receiver:       receiver,
+					signature:      fullSig,
+					isSubContainer: true,
+				})
+				for _, sc := range subs {
+					nodes = append(nodes, classifiedNode{
+						node:       sc.node,
+						kind:       KindDeclaration,
+						start:      sc.start,
+						end:        sc.end,
+						declKind:   sc.declKind,
+						name:       sc.name,
+						isSubChunk: true,
+						subKind:    sc.subKind,
+						subLabel:   sc.label,
+					})
+				}
+				continue
+			}
+		}
 		if kind == KindInterstitial {
 			nested := collectNestedDeclarationNodes(bt, child)
 			if len(nested) > 0 {
@@ -163,7 +215,7 @@ func extractImpl(filename string, source []byte, opts ExtractOptions) (*EntityLi
 		}
 	}
 	if !hasStructuralNode {
-		return nil, fmt.Errorf("unsupported file type: %s", filename)
+		return nil, fmt.Errorf("unsupported file type: %s", el.Path)
 	}
 	el.Entities = append(el.Entities, buildCoveringEntities(source, nodes, bt)...)
 
@@ -217,12 +269,24 @@ func buildCoveringEntities(source []byte, nodes []classifiedNode, bt *gotreesitt
 
 		// Extract name and receiver for declarations.
 		if cn.kind == KindDeclaration {
-			if cn.node != nil {
+			if cn.isSubChunk {
+				e.Name = cn.name
+				e.DeclKind = cn.declKind
+				e.SubChunkKind = cn.subKind
+				e.SubChunkLabel = cn.subLabel
+				e.Signature = declarationSignature(e.Body)
+			} else if cn.node != nil {
 				e.Name, e.Receiver = extractNameAndReceiver(bt, cn.node)
+				e.Signature = declarationSignature(e.Body)
 			} else {
 				e.Name, e.Receiver = cn.name, cn.receiver
+				if cn.signature != "" {
+					e.Signature = cn.signature
+				} else {
+					e.Signature = declarationSignature(e.Body)
+				}
 			}
-			e.Signature = declarationSignature(e.Body)
+			e.ComputeHash()
 		}
 
 		// Set line numbers from tree-sitter points (0-indexed rows).
@@ -598,13 +662,21 @@ func declarationSignature(body []byte) string {
 
 func assignIdentityOrdinals(el *EntityList) {
 	counters := make(map[string]int)
+	currentParentKey := ""
 	for i := range el.Entities {
-		base := identityBaseKey(&el.Entities[i])
+		ent := &el.Entities[i]
+		if ent.Kind == KindDeclaration && ent.SubChunkKind != "" && ent.ParentKey == "" {
+			ent.ParentKey = currentParentKey
+		}
+		base := identityBaseKey(ent)
 		if base == "" {
 			continue
 		}
-		el.Entities[i].Ordinal = counters[base]
+		ent.Ordinal = counters[base]
 		counters[base]++
+		if ent.Kind == KindDeclaration && ent.SubChunkKind == "" {
+			currentParentKey = ent.IdentityKey()
+		}
 	}
 }
 
@@ -615,6 +687,9 @@ func identityBaseKey(e *Entity) string {
 	case KindImportBlock:
 		return "import_block"
 	case KindDeclaration:
+		if e.SubChunkKind != "" && e.ParentKey != "" {
+			return fmt.Sprintf("%s#sub:%s:%s", e.ParentKey, e.SubChunkKind, e.SubChunkLabel)
+		}
 		// Must mirror IdentityKey's declaration components (minus Ordinal) so
 		// overloads sharing a name/kind/receiver are counted together and get
 		// distinct ordinals. Signature is excluded — see IdentityKey.

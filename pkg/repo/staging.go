@@ -1,6 +1,7 @@
 package repo
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -87,6 +88,10 @@ func (r *Repo) ReadStaging() (*Staging, error) {
 		return nil, fmt.Errorf("read staging: %w", err)
 	}
 
+	if isStagingBinary(data) {
+		return UnmarshalStagingBinary(data)
+	}
+
 	var stg Staging
 	if err := json.Unmarshal(data, &stg); err != nil {
 		return nil, fmt.Errorf("read staging: unmarshal: %w", err)
@@ -107,12 +112,23 @@ func (r *Repo) writeStaging(s *Staging, invalidateStatusCache bool) error {
 		return fmt.Errorf("write staging: %w", err)
 	}
 
-	data, err := json.MarshalIndent(s, "", "  ")
-	if err != nil {
-		return fmt.Errorf("write staging: marshal: %w", err)
+	var (
+		data []byte
+		err  error
+	)
+	if r.IsBinaryIndexEnabled() {
+		data, err = MarshalStagingBinary(s)
+		if err != nil {
+			return fmt.Errorf("write staging binary: %w", err)
+		}
+	} else {
+		data, err = json.MarshalIndent(s, "", "  ")
+		if err != nil {
+			return fmt.Errorf("write staging: marshal: %w", err)
+		}
+		data = append(data, '\n')
 	}
 
-	data = append(data, '\n')
 	if err := writeFileAtomic(r.indexPath(), data, 0o644); err != nil {
 		return fmt.Errorf("write staging: %w", err)
 	}
@@ -223,7 +239,14 @@ func entityWorkerCount() int {
 			return n
 		}
 	}
-	return 2
+	n := runtime.GOMAXPROCS(0)
+	if n < 2 {
+		return 2
+	}
+	if n > 8 {
+		return 8
+	}
+	return n
 }
 
 // entityMemoryBudgetMB returns the memory budget (in MB) for in-flight source
@@ -291,6 +314,7 @@ func (r *Repo) add(paths []string, progress AddProgressFunc, opts AddOptions) er
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	chunkStore := r.IsChunkStoreEnabled()
 	workersCount := addWorkerCount(len(toAdd))
 	jobs := orderedIndexJobs(ctx, toAdd)
 	preparedResults := make(chan indexedResult[preparedAddEntry], workersCount)
@@ -300,7 +324,7 @@ func (r *Repo) add(paths []string, progress AddProgressFunc, opts AddOptions) er
 		go func() {
 			defer workers.Done()
 			for job := range jobs {
-				entry, content, err := r.prepareBlobEntry(job.value, opts)
+				entry, content, err := r.prepareBlobEntry(job.value, opts, chunkStore)
 				select {
 				case preparedResults <- indexedResult[preparedAddEntry]{
 					index: job.index,
@@ -335,11 +359,14 @@ func (r *Repo) add(paths []string, progress AddProgressFunc, opts AddOptions) er
 			<-blobDone
 			return fmt.Errorf("add: %w", err)
 		}
+		var retained []byte
+		if chunkStore && len(toAdd) <= 64 && len(prepared.content) <= 2*1024*1024 {
+			retained = prepared.content
+		}
 		blobs[i] = blobResult{
 			relPath: relPath,
 			entry:   prepared.entry,
-			// Content not retained; Phase 2 re-reads from blob store
-			// to avoid accumulating all file contents in memory.
+			content: retained,
 		}
 		stg.Entries[relPath] = prepared.entry
 	}
@@ -347,6 +374,9 @@ func (r *Repo) add(paths []string, progress AddProgressFunc, opts AddOptions) er
 
 	// ── Phase 2: Entity extraction (bounded concurrency) ──────────────
 	if !opts.SkipEntities {
+		if chunkStore {
+			r.Store.BeginChunkBlobBatch()
+		}
 		emitAddProgress(progress, AddProgress{
 			Phase: AddProgressPhaseEntityStart,
 			Total: len(blobs),
@@ -365,7 +395,7 @@ func (r *Repo) add(paths []string, progress AddProgressFunc, opts AddOptions) er
 				defer entityWg.Done()
 				for idx := range entityJobs {
 					br := &blobs[idx]
-					if err := r.extractAndStoreEntities(ctx, sem, br, opts); err != nil {
+					if err := r.extractAndStoreEntities(ctx, sem, br, opts, chunkStore); err != nil {
 						entityErrOnce.Do(func() { entityErr = err })
 						return
 					}
@@ -384,6 +414,11 @@ func (r *Repo) add(paths []string, progress AddProgressFunc, opts AddOptions) er
 		close(entityJobs)
 		entityWg.Wait()
 
+		if chunkStore {
+			if batchErr := r.Store.EndChunkBlobBatch(); batchErr != nil && entityErr == nil {
+				entityErr = batchErr
+			}
+		}
 		if entityErr != nil {
 			return fmt.Errorf("add: %w", entityErr)
 		}
@@ -421,48 +456,66 @@ func (r *Repo) add(paths []string, progress AddProgressFunc, opts AddOptions) er
 }
 
 // extractAndStoreEntities performs entity extraction for a single blob result,
-// guarded by the source-bytes semaphore. It updates br.entry.EntityListHash
-// in place and calls the AddHook if set.
-func (r *Repo) extractAndStoreEntities(ctx context.Context, sem *sourceBytesSemaphore, br *blobResult, opts AddOptions) error {
+// guarded by the source-bytes semaphore. In format v2 (chunkStore=true), parsed
+// files store only deduplicated EntityObj chunks + EntityListObj (with BlobHash
+// registered in chunk_blobs.idx) and only fall back to raw Blob storage when a
+// file cannot be structurally covered.
+func (r *Repo) extractAndStoreEntities(ctx context.Context, sem *sourceBytesSemaphore, br *blobResult, opts AddOptions, chunkStore bool) error {
 	br.entry.ExtractionDiagnostics = nil
 
-	// Read content from the blob store instead of retaining it in memory
-	// across phases. This prevents holding all file contents simultaneously.
+	ensureFallbackBlob := func(raw []byte) error {
+		if !chunkStore || raw == nil || r.Store.Has(br.entry.BlobHash) {
+			return nil
+		}
+		_, err := r.Store.WriteBlob(&object.Blob{Data: raw})
+		return err
+	}
+
 	var content []byte
 	if br.content != nil {
 		content = br.content
 		br.content = nil // allow GC
-	} else {
+	} else if r.Store.Has(br.entry.BlobHash) {
 		blob, err := r.Store.ReadBlob(br.entry.BlobHash)
 		if err != nil {
-			return nil // blob missing, skip entity extraction
+			return nil
 		}
 		content = blob.Data
+	} else {
+		absPath := filepath.Join(r.RootDir, filepath.FromSlash(br.relPath))
+		diskBytes, err := os.ReadFile(absPath)
+		if err != nil {
+			return fmt.Errorf("re-read %q for chunk extraction: %w", br.relPath, err)
+		}
+		if r.IsLFSTracked(br.relPath) {
+			return nil
+		}
+		if computed := object.HashObject(object.TypeBlob, diskBytes); computed != br.entry.BlobHash {
+			return fmt.Errorf("file %q modified concurrently during add", br.relPath)
+		}
+		content = diskBytes
 	}
 	if len(content) == 0 {
-		return nil
+		return ensureFallbackBlob(content)
 	}
 
-	// Skip binary content and oversized files to prevent tree-sitter
-	// from allocating runaway ASTs.
 	if isBinaryContent(content) {
-		return nil
+		return ensureFallbackBlob(content)
 	}
 	if int64(len(content)) > maxEntityExtractionSize {
 		addExtractionDiagnostic(br.entry, "warning", "entity_extraction_oversized",
 			fmt.Sprintf("entity extraction skipped for %s: file is %d bytes, limit is %d", br.relPath, len(content), maxEntityExtractionSize))
-		return nil
+		return ensureFallbackBlob(content)
 	}
 
-	// Detect language to check the denylist before acquiring semaphore.
 	langEntry := grammars.DetectLanguage(br.relPath)
 	if langEntry == nil {
-		return nil // unsupported file type — no entities
+		return ensureFallbackBlob(content)
 	}
 	if entity.ShouldSkipExtraction(langEntry.Name, int64(len(content)), opts.ForceEntities) {
 		addExtractionDiagnostic(br.entry, "info", "entity_extraction_data_format_skipped",
 			fmt.Sprintf("entity extraction skipped for %s: %s data format is %d bytes", br.relPath, langEntry.Name, len(content)))
-		return nil
+		return ensureFallbackBlob(content)
 	}
 
 	n := int64(len(content))
@@ -475,15 +528,17 @@ func (r *Repo) extractAndStoreEntities(ctx context.Context, sem *sourceBytesSema
 		ForceEntities: opts.ForceEntities,
 	})
 	if extractErr != nil {
-		if errors.Is(extractErr, entity.ErrDataFormatSkipped) {
+		switch {
+		case errors.Is(extractErr, entity.ErrDataFormatSkipped):
 			addExtractionDiagnostic(br.entry, "info", "entity_extraction_data_format_skipped", extractErr.Error())
-			return nil
+		case errors.Is(extractErr, entity.ErrParseStoppedEarly):
+			addExtractionDiagnostic(br.entry, "warning", "entity_extraction_stopped_early", extractErr.Error())
+		default:
+			addExtractionDiagnostic(br.entry, "warning", "entity_extraction_failed", extractErr.Error())
 		}
-		// Non-fatal: unsupported file types, parse errors, etc.
-		addExtractionDiagnostic(br.entry, "warning", "entity_extraction_failed", extractErr.Error())
-		return nil
+		return ensureFallbackBlob(content)
 	}
-	if entity.HasParseErrors(br.relPath, content) {
+	if el.HasSyntaxErrors {
 		diag := object.EntityExtractionDiagnostic{
 			Severity: "warning",
 			Code:     "entity_extraction_parse_errors",
@@ -497,10 +552,19 @@ func (r *Repo) extractAndStoreEntities(ctx context.Context, sem *sourceBytesSema
 		})
 	}
 	if len(el.Entities) == 0 {
-		return nil
+		return ensureFallbackBlob(content)
 	}
 
-	entityListHash, err := r.writeEntityList(br.relPath, el)
+	coveredBlobHash := object.Hash("")
+	if chunkStore {
+		if bytes.Equal(entity.Reconstruct(el), content) {
+			coveredBlobHash = br.entry.BlobHash
+		} else if err := ensureFallbackBlob(content); err != nil {
+			return err
+		}
+	}
+
+	entityListHash, err := r.writeEntityListWithBlob(br.relPath, coveredBlobHash, el, chunkStore)
 	if err != nil {
 		return fmt.Errorf("write entities %q: %w", br.relPath, err)
 	}
@@ -600,10 +664,8 @@ func addWorkerCount(total int) int {
 }
 
 // prepareBlobEntry performs Phase 1 work for a single file: stat, read, LFS
-// check, and blob write. It returns the staging entry (with BlobHash set,
-// EntityListHash empty) and the raw content for Phase 2 entity extraction.
-// Binary files are staged but return nil content to skip entity extraction.
-func (r *Repo) prepareBlobEntry(relPath string, opts AddOptions) (*StagingEntry, []byte, error) {
+// check, and (for non-chunk-backed files or v1 repos) raw blob write.
+func (r *Repo) prepareBlobEntry(relPath string, opts AddOptions, chunkStore bool) (*StagingEntry, []byte, error) {
 	cleanPath, err := validateRepoPath(relPath)
 	if err != nil {
 		return nil, nil, err
@@ -614,7 +676,6 @@ func (r *Repo) prepareBlobEntry(relPath string, opts AddOptions) (*StagingEntry,
 		return nil, nil, err
 	}
 
-	// Stat first to check size before reading into memory.
 	info, err := os.Stat(absPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("stat %q: %w", relPath, err)
@@ -629,9 +690,8 @@ func (r *Repo) prepareBlobEntry(relPath string, opts AddOptions) (*StagingEntry,
 		return nil, nil, fmt.Errorf("read %q: %w", relPath, err)
 	}
 
-	// LFS: if file is tracked via .graftattributes filter=lfs,
-	// store actual content in LFS and replace with pointer.
-	if r.IsLFSTracked(relPath) {
+	isLFS := r.IsLFSTracked(relPath)
+	if isLFS {
 		oid, err := r.StoreLFSObject(content)
 		if err != nil {
 			return nil, nil, fmt.Errorf("lfs store %q: %w", relPath, err)
@@ -639,9 +699,22 @@ func (r *Repo) prepareBlobEntry(relPath string, opts AddOptions) (*StagingEntry,
 		content = WriteLFSPointer(oid, int64(len(content)))
 	}
 
-	blobHash, err := r.Store.WriteBlob(&object.Blob{Data: content})
-	if err != nil {
-		return nil, nil, fmt.Errorf("write blob %q: %w", relPath, err)
+	isBin := isBinaryContent(content)
+	deferRawBlob := false
+	if chunkStore && !opts.SkipEntities && !isLFS && !isBin && len(content) > 0 && int64(len(content)) <= maxEntityExtractionSize {
+		if langEntry := grammars.DetectLanguage(relPath); langEntry != nil && !entity.ShouldSkipExtraction(langEntry.Name, int64(len(content)), opts.ForceEntities) {
+			deferRawBlob = true
+		}
+	}
+
+	var blobHash object.Hash
+	if deferRawBlob {
+		blobHash = object.HashObject(object.TypeBlob, content)
+	} else {
+		blobHash, err = r.Store.WriteBlob(&object.Blob{Data: content})
+		if err != nil {
+			return nil, nil, fmt.Errorf("write blob %q: %w", relPath, err)
+		}
 	}
 
 	entry := &StagingEntry{
@@ -650,8 +723,7 @@ func (r *Repo) prepareBlobEntry(relPath string, opts AddOptions) (*StagingEntry,
 	}
 	setStagingEntryStat(entry, info, modeFromFileInfo(info))
 
-	// Binary files: write the blob but skip entity extraction.
-	if isBinaryContent(content) {
+	if isBin {
 		return entry, nil, nil
 	}
 
@@ -705,8 +777,13 @@ func (r *Repo) remove(paths []string, cached bool) error {
 // writeEntityList writes each entity as an EntityObj to the store, collects
 // their hashes, then writes and returns the hash of the EntityListObj.
 func (r *Repo) writeEntityList(relPath string, el *entity.EntityList) (object.Hash, error) {
-	var refs []object.Hash
-	for _, ent := range el.Entities {
+	return r.writeEntityListWithBlob(relPath, "", el, r.IsChunkStoreEnabled())
+}
+
+func (r *Repo) writeEntityListWithBlob(relPath string, blobHash object.Hash, el *entity.EntityList, enrichV2 bool) (object.Hash, error) {
+	refs := make([]object.Hash, 0, len(el.Entities))
+	for i := range el.Entities {
+		ent := &el.Entities[i]
 		entObj := &object.EntityObj{
 			Kind:     ent.Kind.String(),
 			Name:     ent.Name,
@@ -714,6 +791,21 @@ func (r *Repo) writeEntityList(relPath string, el *entity.EntityList) (object.Ha
 			Receiver: ent.Receiver,
 			Body:     ent.Body,
 			BodyHash: object.Hash(ent.BodyHash),
+		}
+		if enrichV2 {
+			entObj.IdentityKey = ent.IdentityKey()
+			entObj.Ordinal = ent.Ordinal
+			entObj.HasOrdinal = true
+			entObj.Signature = ent.Signature
+			entObj.SignatureHash = ent.SignatureHash
+			entObj.SkeletonHash = ent.SkeletonHash
+			entObj.ParentKey = ent.ParentKey
+			entObj.SubChunkKind = ent.SubChunkKind
+			entObj.SubChunkLabel = ent.SubChunkLabel
+			entObj.PrevEntityKey = ent.PrevEntityKey
+			entObj.NextEntityKey = ent.NextEntityKey
+			entObj.StartLine = ent.StartLine
+			entObj.EndLine = ent.EndLine
 		}
 		h, err := r.Store.WriteEntity(entObj)
 		if err != nil {
@@ -723,10 +815,12 @@ func (r *Repo) writeEntityList(relPath string, el *entity.EntityList) (object.Ha
 	}
 
 	elObj := &object.EntityListObj{
-		Language:    el.Language,
-		Path:        relPath,
-		EntityRefs:  refs,
-		Diagnostics: entityDiagnosticsToObject(el.Diagnostics),
+		Language:        el.Language,
+		Path:            relPath,
+		BlobHash:        blobHash,
+		HasSyntaxErrors: enrichV2 && el.HasSyntaxErrors,
+		EntityRefs:      refs,
+		Diagnostics:     entityDiagnosticsToObject(el.Diagnostics),
 	}
 	return r.Store.WriteEntityList(elObj)
 }

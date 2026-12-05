@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/odvcencio/graft/pkg/entity"
 	"github.com/odvcencio/graft/pkg/object"
 	"github.com/odvcencio/graft/pkg/remote"
 	"github.com/odvcencio/graft/pkg/repo"
@@ -227,6 +228,23 @@ func (c *Coordinator) OnCommit(commitHash object.Hash, workspaces map[string]str
 		impact, _ = c.AnalyzeImpact(changes, workspaces)
 	}
 
+	// Release editing claims on committed entities before publishing the commit
+	// event so peers reacting to the feed see the locks already cleared.
+	claims, _ := c.ListClaims()
+	for _, cl := range claims {
+		if cl.Agent != c.AgentID || cl.Mode != ClaimEditing {
+			continue
+		}
+		for _, change := range changes {
+			if cl.EntityKey == change.Key ||
+				cl.EntityKey == "file:"+change.File ||
+				(extractNameFromKey(cl.EntityKey) != "" && extractNameFromKey(cl.EntityKey) == extractNameFromKey(change.Key)) {
+				_ = c.ReleaseClaim(cl.EntityKeyHash)
+				break
+			}
+		}
+	}
+
 	// Get agent info for the feed event
 	agentName := c.AgentID
 	if agent, err := c.GetAgent(c.AgentID); err == nil {
@@ -245,20 +263,6 @@ func (c *Coordinator) OnCommit(commitHash object.Hash, workspaces map[string]str
 	}
 	if err := c.AppendFeed(event); err != nil {
 		return fmt.Errorf("append feed: %w", err)
-	}
-
-	// Release editing claims on committed entities
-	claims, _ := c.ListClaims()
-	for _, cl := range claims {
-		if cl.Agent != c.AgentID || cl.Mode != ClaimEditing {
-			continue
-		}
-		for _, change := range changes {
-			if cl.EntityKey == change.Key || extractNameFromKey(cl.EntityKey) == extractNameFromKey(change.Key) {
-				_ = c.ReleaseClaim(cl.EntityKeyHash)
-				break
-			}
-		}
 	}
 
 	// Auto-push coord refs if configured
@@ -354,9 +358,9 @@ func (c *Coordinator) PublishDigestToFeed(digest *ActivityDigest) error {
 	})
 }
 
-// diffTrees compares two tree hashes and returns entity changes.
-// This uses the repo's FlattenTree to get file-level diffs and
-// infers entity changes from changed Go files.
+// diffTrees compares two tree hashes and returns real structural entity changes
+// across all supported languages (reusing persisted v2 chunks without re-parsing),
+// falling back to file-level entries only when no declaration entities exist.
 func (c *Coordinator) diffTrees(oldTree, newTree object.Hash) []EntityChange {
 	oldEntries, err := c.Repo.FlattenTree(oldTree)
 	if err != nil {
@@ -367,57 +371,76 @@ func (c *Coordinator) diffTrees(oldTree, newTree object.Hash) []EntityChange {
 		return nil
 	}
 
-	// Build maps keyed by path
-	oldMap := make(map[string]object.Hash)
+	oldMap := make(map[string]repo.TreeFileEntry, len(oldEntries))
 	for _, e := range oldEntries {
-		oldMap[e.Path] = e.BlobHash
+		oldMap[e.Path] = e
 	}
-	newMap := make(map[string]object.Hash)
+	newMap := make(map[string]repo.TreeFileEntry, len(newEntries))
 	for _, e := range newEntries {
-		newMap[e.Path] = e.BlobHash
+		newMap[e.Path] = e
 	}
 
 	var changes []EntityChange
 
-	// Check for changed and added files
-	for path, newHash := range newMap {
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+	for path, newEntry := range newMap {
+		oldEntry, existed := oldMap[path]
+		if existed && oldEntry.BlobHash == newEntry.BlobHash {
 			continue
 		}
-		oldHash, existed := oldMap[path]
-		if !existed {
-			changes = append(changes, EntityChange{
-				Key:    "file:" + path,
-				File:   path,
-				Change: "entity_added",
-			})
-		} else if oldHash != newHash {
-			changes = append(changes, EntityChange{
-				Key:    "file:" + path,
-				File:   path,
-				Change: "body_changed",
-			})
+		if newEntry.EntityListHash != "" || (existed && oldEntry.EntityListHash != "") {
+			var oldEL, newEL *entity.EntityList
+			if existed && oldEntry.EntityListHash != "" {
+				oldEL, _, _ = c.Repo.ReadOrExtractEntityList(oldEntry)
+			}
+			if newEntry.EntityListHash != "" {
+				newEL, _, _ = c.Repo.ReadOrExtractEntityList(newEntry)
+			}
+			if entChanges := diffEntityListsForCoord(path, oldEL, newEL); len(entChanges) > 0 {
+				changes = append(changes, entChanges...)
+				continue
+			}
 		}
+
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		changeKind := "body_changed"
+		if !existed {
+			changeKind = "entity_added"
+		}
+		changes = append(changes, EntityChange{
+			Key:    "file:" + path,
+			File:   path,
+			Change: changeKind,
+		})
 	}
 
-	// Check for removed files
-	for path := range oldMap {
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+	for path, oldEntry := range oldMap {
+		if _, exists := newMap[path]; exists {
 			continue
 		}
-		if _, exists := newMap[path]; !exists {
-			changes = append(changes, EntityChange{
-				Key:    "file:" + path,
-				File:   path,
-				Change: "entity_removed",
-			})
+		if oldEntry.EntityListHash != "" {
+			if oldEL, _, lErr := c.Repo.ReadOrExtractEntityList(oldEntry); lErr == nil {
+				if entChanges := diffEntityListsForCoord(path, oldEL, nil); len(entChanges) > 0 {
+					changes = append(changes, entChanges...)
+					continue
+				}
+			}
 		}
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		changes = append(changes, EntityChange{
+			Key:    "file:" + path,
+			File:   path,
+			Change: "entity_removed",
+		})
 	}
 
 	return changes
 }
 
-// treeEntities returns all Go files in a tree as entity changes.
+// treeEntities returns all declarations (or file fallbacks) in a tree as entity changes.
 func (c *Coordinator) treeEntities(treeHash object.Hash, changeType string) []EntityChange {
 	entries, err := c.Repo.FlattenTree(treeHash)
 	if err != nil {
@@ -426,7 +449,28 @@ func (c *Coordinator) treeEntities(treeHash object.Hash, changeType string) []En
 
 	var changes []EntityChange
 	for _, e := range entries {
-		if !strings.HasSuffix(e.Path, ".go") || strings.HasSuffix(e.Path, "_test.go") {
+		if e.EntityListHash != "" {
+			if el, _, lErr := c.Repo.ReadOrExtractEntityList(e); lErr == nil && el != nil {
+				var added []EntityChange
+				for i := range el.Entities {
+					ent := &el.Entities[i]
+					if ent.Kind != entity.KindDeclaration || ent.Name == "" {
+						continue
+					}
+					added = append(added, EntityChange{
+						Key:          ent.IdentityKey(),
+						File:         e.Path,
+						Change:       changeType,
+						NewSignature: ent.Signature,
+					})
+				}
+				if len(added) > 0 {
+					changes = append(changes, added...)
+					continue
+				}
+			}
+		}
+		if strings.HasSuffix(e.Path, "_test.go") {
 			continue
 		}
 		changes = append(changes, EntityChange{
@@ -436,4 +480,70 @@ func (c *Coordinator) treeEntities(treeHash object.Hash, changeType string) []En
 		})
 	}
 	return changes
+}
+
+func diffEntityListsForCoord(path string, oldEL, newEL *entity.EntityList) []EntityChange {
+	oldMap := entity.BuildEntityMap(oldEL)
+	newMap := entity.BuildEntityMap(newEL)
+
+	var out []EntityChange
+	if newEL != nil {
+		for i := range newEL.Entities {
+			ne := &newEL.Entities[i]
+			if ne.Kind != entity.KindDeclaration || ne.Name == "" {
+				continue
+			}
+			key := ne.IdentityKey()
+			oe, existed := oldMap[key]
+			if !existed {
+				out = append(out, EntityChange{
+					Key:          key,
+					File:         path,
+					Change:       "entity_added",
+					NewSignature: ne.Signature,
+				})
+				continue
+			}
+			if oe.BodyHash == ne.BodyHash {
+				continue
+			}
+			if oe.Signature != ne.Signature {
+				out = append(out, EntityChange{
+					Key:          key,
+					File:         path,
+					Change:       "signature_changed",
+					Breaking:     true,
+					OldSignature: oe.Signature,
+					NewSignature: ne.Signature,
+				})
+			} else {
+				out = append(out, EntityChange{
+					Key:          key,
+					File:         path,
+					Change:       "body_changed",
+					OldSignature: oe.Signature,
+					NewSignature: ne.Signature,
+				})
+			}
+		}
+	}
+	if oldEL != nil {
+		for i := range oldEL.Entities {
+			oe := &oldEL.Entities[i]
+			if oe.Kind != entity.KindDeclaration || oe.Name == "" {
+				continue
+			}
+			key := oe.IdentityKey()
+			if _, stillExists := newMap[key]; !stillExists {
+				out = append(out, EntityChange{
+					Key:          key,
+					File:         path,
+					Change:       "entity_removed",
+					Breaking:     true,
+					OldSignature: oe.Signature,
+				})
+			}
+		}
+	}
+	return out
 }

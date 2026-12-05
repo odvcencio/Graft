@@ -120,7 +120,7 @@ func (p *PackWriter) WriteEntry(objType PackObjectType, data []byte) error {
 	return p.writeCompressedEntry(objType, uint64(len(data)), compressed)
 }
 
-// WriteOfsDelta writes an OFS_DELTA entry using an insert-only delta stream.
+// WriteOfsDelta writes an OFS_DELTA entry using copy+insert delta encoding.
 func (p *PackWriter) WriteOfsDelta(baseOffset uint64, baseData, targetData []byte) error {
 	if p.finished {
 		return fmt.Errorf("pack writer already finished")
@@ -133,7 +133,7 @@ func (p *PackWriter) WriteOfsDelta(baseOffset uint64, baseData, targetData []byt
 		return fmt.Errorf("base offset %d must be before current offset %d", baseOffset, current)
 	}
 
-	delta := buildInsertOnlyDelta(baseData, targetData)
+	delta := buildDelta(baseData, targetData)
 	header := encodePackEntryHeader(PackOfsDelta, uint64(len(delta)))
 	ofs := encodeOfsDeltaDistance(current - baseOffset)
 	compressed, err := compressPackPayload(delta)

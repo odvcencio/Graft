@@ -27,9 +27,10 @@ type GCSummary struct {
 
 // VerifySummary reports the outcome of Store.Verify.
 type VerifySummary struct {
-	LooseObjects int
-	PackFiles    int
-	PackObjects  int
+	LooseObjects     int
+	PackFiles        int
+	PackObjects      int
+	ChunkBackedBlobs int
 }
 
 // GC packs all loose objects that are not already indexed by an existing pack
@@ -225,6 +226,7 @@ func (s *Store) gcWithReachableSet(reachable map[Hash]struct{}) (*GCSummary, err
 	if removeFailed > 0 {
 		slog.Warn("gc: some loose objects could not be removed", "failed", removeFailed, "total", len(toPack))
 	}
+	_ = s.pruneChunkBackedBlobs()
 
 	return &GCSummary{
 		PackedObjects: len(toPack),
@@ -343,6 +345,12 @@ func (s *Store) Verify() (*VerifySummary, error) {
 		}
 		report.PackFiles++
 	}
+
+	chunkBacked, err := s.verifyChunkBackedBlobs()
+	if err != nil {
+		return nil, err
+	}
+	report.ChunkBackedBlobs = chunkBacked
 
 	return report, nil
 }

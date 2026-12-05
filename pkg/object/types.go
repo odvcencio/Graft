@@ -64,22 +64,37 @@ type TagObj struct {
 	Data       []byte
 }
 
-// EntityObj represents a single code entity (function, type, etc.).
+// EntityObj represents a single code entity / chunk (function, type, sub-chunk, etc.).
 type EntityObj struct {
-	Kind     string // e.g. "function", "type", "method"
-	Name     string
-	DeclKind string // language-specific declaration kind
-	Receiver string // method receiver, empty for non-methods
-	Body     []byte
-	BodyHash Hash
+	Kind          string // e.g. "declaration", "import_block", "preamble", "interstitial"
+	Name          string
+	DeclKind      string // language-specific declaration kind
+	Receiver      string // method receiver, empty for non-methods
+	IdentityKey   string // canonical entity identity key across revisions (v2+)
+	Ordinal       int    // stable ordinal among entities sharing base identity
+	HasOrdinal    bool   // true when Ordinal was explicitly persisted
+	Signature     string // normalized single-line signature/header
+	SignatureHash string // SHA-256 of normalized Signature
+	SkeletonHash  string // SHA-256 of alpha/comment-normalized AST skeleton
+	ParentKey     string // enclosing declaration IdentityKey for sub-chunks
+	SubChunkKind  string // e.g. "case", "subtest", "local_decl"
+	SubChunkLabel string // normalized semantic label for sub-chunk
+	PrevEntityKey string // previous non-interstitial key (for interstitials)
+	NextEntityKey string // next non-interstitial key (for interstitials)
+	StartLine     int    // 1-indexed start line in file
+	EndLine       int    // 1-indexed end line in file
+	Body          []byte
+	BodyHash      Hash
 }
 
-// EntityListObj is an ordered list of entity references for a file.
+// EntityListObj is an ordered list of entity references covering a file.
 type EntityListObj struct {
-	Language    string
-	Path        string
-	EntityRefs  []Hash // ordered refs to EntityObj hashes
-	Diagnostics []EntityExtractionDiagnostic
+	Language        string
+	Path            string
+	BlobHash        Hash   // SHA-256 blob hash reconstructed by concatenating EntityRefs (v2+)
+	HasSyntaxErrors bool   // true if tree-sitter reported syntax errors during extraction
+	EntityRefs      []Hash // ordered refs to EntityObj hashes
+	Diagnostics     []EntityExtractionDiagnostic
 }
 
 type EntityExtractionDiagnostic struct {

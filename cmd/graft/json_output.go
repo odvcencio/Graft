@@ -5,6 +5,7 @@ import (
 	"io"
 	"reflect"
 
+	"github.com/odvcencio/graft/pkg/codegraph"
 	"github.com/odvcencio/graft/pkg/coord"
 	"github.com/odvcencio/graft/pkg/coordd"
 )
@@ -267,16 +268,16 @@ type JSONWorkonOutput struct {
 
 // JSONContextOutput is the top-level JSON output for "graft context --json".
 type JSONContextOutput struct {
-	SchemaVersion int                    `json:"schemaVersion,omitempty"`
-	Target        coord.ContextSection   `json:"target"`
-	Dependencies  []coord.ContextSection `json:"dependencies"`
-	Dependents    []coord.ContextSection `json:"dependents"`
-	BudgetTokens  int                    `json:"budget_tokens"`
-	UsedTokens    int                    `json:"used_tokens"`
-	Truncated     bool                   `json:"truncated"`
+	SchemaVersion int                        `json:"schemaVersion,omitempty"`
+	Target        codegraph.ContextSection   `json:"target"`
+	Dependencies  []codegraph.ContextSection `json:"dependencies"`
+	Dependents    []codegraph.ContextSection `json:"dependents"`
+	BudgetTokens  int                        `json:"budget_tokens"`
+	UsedTokens    int                        `json:"used_tokens"`
+	Truncated     bool                       `json:"truncated"`
 }
 
-func entityContextResultToJSON(result coord.EntityContextResult) JSONContextOutput {
+func entityContextResultToJSON(result codegraph.EntityContextResult) JSONContextOutput {
 	return JSONContextOutput{
 		Target:       result.Target,
 		Dependencies: result.Dependencies,

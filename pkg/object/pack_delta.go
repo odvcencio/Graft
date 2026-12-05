@@ -2,6 +2,7 @@ package object
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 )
@@ -76,23 +77,186 @@ func decodeOfsDeltaDistance(data []byte) (uint64, int, error) {
 }
 
 // buildInsertOnlyDelta returns a valid Git delta stream by encoding the target
-// object as literal insert chunks. This is intentionally simple and correct; it
-// trades compression ratio for deterministic behavior.
+// object as literal insert chunks. Kept for fallback and baseline tests.
 func buildInsertOnlyDelta(base, target []byte) []byte {
 	var out bytes.Buffer
 	out.Write(encodeDeltaVarint(uint64(len(base))))
 	out.Write(encodeDeltaVarint(uint64(len(target))))
+	emitDeltaInserts(&out, target)
+	return out.Bytes()
+}
 
-	for pos := 0; pos < len(target); {
-		chunk := len(target) - pos
+const (
+	deltaMinMatchLen  = 8
+	deltaHashBlockLen = 8
+	deltaMaxBaseIndex = 1 << 24 // 16 MiB cap for hash-indexed copy matching
+)
+
+// buildDelta encodes target relative to base using Git-compatible COPY + INSERT
+// instructions backed by an 8-byte block hash table over base. Falls back to
+// literal inserts when base or target is shorter than deltaMinMatchLen.
+func buildDelta(base, target []byte) []byte {
+	if len(base) < deltaMinMatchLen || len(target) < deltaMinMatchLen || len(base) > deltaMaxBaseIndex {
+		return buildInsertOnlyDelta(base, target)
+	}
+
+	var out bytes.Buffer
+	out.Write(encodeDeltaVarint(uint64(len(base))))
+	out.Write(encodeDeltaVarint(uint64(len(target))))
+
+	// Build a compact open-addressed / direct-mapped anchor table over stride-4
+	// 8-byte blocks of base (capped at 64K buckets -> 256 KB stack/heap friendly).
+	const stride = 4
+	numBlocks := (len(base) - deltaHashBlockLen) / stride + 1
+	tableBits := 10
+	for (1<<tableBits) < numBlocks && tableBits < 16 {
+		tableBits++
+	}
+	tableMask := uint64((1 << tableBits) - 1)
+	// Store base offset + 1 (0 means empty slot). Keep 2-way associative slots
+	// so recent and earlier anchors both remain reachable.
+	table := make([][2]uint32, 1<<tableBits)
+	for pos := 0; pos+deltaHashBlockLen <= len(base); pos += stride {
+		h := hashDeltaBlock8(base[pos:]) & tableMask
+		slot := &table[h]
+		slot[1] = slot[0]
+		slot[0] = uint32(pos + 1)
+	}
+
+	encodeDeltaStream(&out, base, target, table, tableMask)
+	return out.Bytes()
+}
+
+func encodeDeltaStream(out *bytes.Buffer, base, target []byte, table [][2]uint32, tableMask uint64) {
+	litStart := 0
+	tPos := 0
+	for tPos+deltaHashBlockLen <= len(target) {
+		h := hashDeltaBlock8(target[tPos:]) & tableMask
+		slot := table[h]
+
+		bestBaseOff := 0
+		bestTargetStart := tPos
+		bestLen := 0
+
+		for _, candPlusOne := range slot {
+			if candPlusOne == 0 {
+				continue
+			}
+			bOff := int(candPlusOne - 1)
+			if binary.LittleEndian.Uint64(base[bOff:]) != binary.LittleEndian.Uint64(target[tPos:]) {
+				continue
+			}
+			mLen := deltaHashBlockLen
+			maxRem := len(base) - bOff
+			if remT := len(target) - tPos; remT < maxRem {
+				maxRem = remT
+			}
+			for mLen < maxRem && base[bOff+mLen] == target[tPos+mLen] {
+				mLen++
+			}
+			back := 0
+			for bOff-back > 0 && tPos-back > litStart && base[bOff-back-1] == target[tPos-back-1] {
+				back++
+			}
+			totalLen := mLen + back
+			if totalLen > bestLen {
+				bestBaseOff = bOff - back
+				bestTargetStart = tPos - back
+				bestLen = totalLen
+			}
+		}
+
+		if bestLen >= deltaMinMatchLen {
+			if bestTargetStart > litStart {
+				emitDeltaInserts(out, target[litStart:bestTargetStart])
+			}
+			emitDeltaCopies(out, bestBaseOff, bestLen)
+			tPos = bestTargetStart + bestLen
+			litStart = tPos
+			continue
+		}
+		tPos++
+	}
+	if litStart < len(target) {
+		emitDeltaInserts(out, target[litStart:])
+	}
+}
+
+func hashDeltaBlock8(b []byte) uint64 {
+	v := binary.LittleEndian.Uint64(b)
+	return (v * 0x9e3779b97f4a7c15) >> 32
+}
+
+func emitDeltaInserts(out *bytes.Buffer, data []byte) {
+	for pos := 0; pos < len(data); {
+		chunk := len(data) - pos
 		if chunk > 127 {
 			chunk = 127
 		}
 		out.WriteByte(byte(chunk))
-		out.Write(target[pos : pos+chunk])
+		out.Write(data[pos : pos+chunk])
 		pos += chunk
 	}
-	return out.Bytes()
+}
+
+func emitDeltaCopies(out *bytes.Buffer, offset, length int) {
+	const maxCopyChunk = 0xffffff
+	for length > 0 {
+		chunk := length
+		if chunk > maxCopyChunk {
+			chunk = maxCopyChunk
+		}
+		var cmd byte = 0x80
+		var args [7]byte
+		nArgs := 0
+
+		off := uint32(offset)
+		if b := byte(off); b != 0 {
+			cmd |= 0x01
+			args[nArgs] = b
+			nArgs++
+		}
+		if b := byte(off >> 8); b != 0 {
+			cmd |= 0x02
+			args[nArgs] = b
+			nArgs++
+		}
+		if b := byte(off >> 16); b != 0 {
+			cmd |= 0x04
+			args[nArgs] = b
+			nArgs++
+		}
+		if b := byte(off >> 24); b != 0 {
+			cmd |= 0x08
+			args[nArgs] = b
+			nArgs++
+		}
+
+		// In Git's pack delta encoding, omitted size bytes decode as 0x10000.
+		if chunk != 0x10000 {
+			sz := uint32(chunk)
+			if b := byte(sz); b != 0 {
+				cmd |= 0x10
+				args[nArgs] = b
+				nArgs++
+			}
+			if b := byte(sz >> 8); b != 0 {
+				cmd |= 0x20
+				args[nArgs] = b
+				nArgs++
+			}
+			if b := byte(sz >> 16); b != 0 {
+				cmd |= 0x40
+				args[nArgs] = b
+				nArgs++
+			}
+		}
+
+		out.WriteByte(cmd)
+		out.Write(args[:nArgs])
+		offset += chunk
+		length -= chunk
+	}
 }
 
 // applyDelta applies Git delta instructions to base and returns the result.

@@ -9,7 +9,8 @@ import (
 )
 
 const (
-	RepositoryFormatVersion          = 1
+	LegacyRepositoryFormatV1         = 1
+	RepositoryFormatVersion          = 2
 	RepositoryConfigSchemaVersion    = 1
 	DefaultRepositoryObjectHash      = "sha256"
 	repositoryConfigFileName         = "config"
@@ -42,10 +43,12 @@ func defaultRepositoryConfig(now time.Time) *RepositoryConfig {
 		CreatedAt:               now.UTC().Format(time.RFC3339),
 		ObjectHash:              DefaultRepositoryObjectHash,
 		Features: map[string]bool{
-			"coord_refs": true,
-			"git_shadow": false,
-			"lfs":        true,
-			"modules":    true,
+			"binary_index": true,
+			"chunk_store":  true,
+			"coord_refs":   true,
+			"git_shadow":   false,
+			"lfs":          true,
+			"modules":      true,
 		},
 	}
 }
@@ -139,6 +142,36 @@ func (r *Repo) MigrateRepositoryConfig() (*RepositoryConfigMigrationResult, erro
 	}
 	result.Migrated = true
 	return result, nil
+}
+
+// IsChunkStoreEnabled reports whether deduplicated chunk-backed blob storage
+// (RepositoryFormatVersion >= 2 or explicit chunk_store feature) is active.
+func (r *Repo) IsChunkStoreEnabled() bool {
+	cfg, err := r.ReadRepositoryConfig()
+	if err != nil || cfg == nil {
+		return false
+	}
+	if cfg.Features != nil {
+		if enabled, ok := cfg.Features["chunk_store"]; ok {
+			return enabled
+		}
+	}
+	return cfg.RepositoryFormatVersion >= 2
+}
+
+// IsBinaryIndexEnabled reports whether the binary GIDX v2 staging index format
+// is active for .graft/index writes.
+func (r *Repo) IsBinaryIndexEnabled() bool {
+	cfg, err := r.ReadRepositoryConfig()
+	if err != nil || cfg == nil {
+		return false
+	}
+	if cfg.Features != nil {
+		if enabled, ok := cfg.Features["binary_index"]; ok {
+			return enabled
+		}
+	}
+	return cfg.RepositoryFormatVersion >= 2
 }
 
 // SetRepositoryFeature updates a feature flag in .graft/config.

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/odvcencio/graft/pkg/entity"
 	"github.com/odvcencio/graft/pkg/merge"
 )
 
@@ -82,20 +83,9 @@ func (r *Repo) threeWayTreeMerge(
 				})
 				continue
 			}
-			// Both changed -- do full structural merge.
-			baseData, err := r.readBlobData(baseMap[path].BlobHash)
-			if err != nil {
-				return nil, err
-			}
-			oursData, err := r.readBlobData(oursMap[path].BlobHash)
-			if err != nil {
-				return nil, err
-			}
-			theirsData, err := r.readBlobData(theirsMap[path].BlobHash)
-			if err != nil {
-				return nil, err
-			}
-			mergeResult, err := merge.MergeFiles(path, baseData, oursData, theirsData)
+			// Both changed -- do full structural merge (preferring persisted v2 chunks).
+			baseEntry := baseMap[path]
+			mergeResult, err := r.mergeFileEntries(path, &baseEntry, oursMap[path], theirsMap[path])
 			if err != nil {
 				return nil, fmt.Errorf("merge %q: %w", path, err)
 			}
@@ -140,15 +130,7 @@ func (r *Repo) threeWayTreeMerge(
 				})
 				continue
 			}
-			oursData, err := r.readBlobData(oursMap[path].BlobHash)
-			if err != nil {
-				return nil, err
-			}
-			theirsData, err := r.readBlobData(theirsMap[path].BlobHash)
-			if err != nil {
-				return nil, err
-			}
-			mergeResult, err := merge.MergeFiles(path, nil, oursData, theirsData)
+			mergeResult, err := r.mergeFileEntries(path, nil, oursMap[path], theirsMap[path])
 			if err != nil {
 				return nil, fmt.Errorf("merge %q: %w", path, err)
 			}
@@ -249,6 +231,38 @@ func (r *Repo) threeWayTreeMerge(
 	}
 
 	return result, nil
+}
+
+func (r *Repo) mergeFileEntries(path string, baseEntry *TreeFileEntry, oursEntry, theirsEntry TreeFileEntry) (*merge.MergeResult, error) {
+	oursEL, oursOK, _ := r.ReadPersistedEntityList(oursEntry)
+	theirsEL, theirsOK, _ := r.ReadPersistedEntityList(theirsEntry)
+	if oursOK && theirsOK {
+		if baseEntry == nil {
+			emptyBase := &entity.EntityList{Language: oursEL.Language, Path: path}
+			return merge.MergeEntityLists(path, nil, oursEL.Source, theirsEL.Source, emptyBase, oursEL, theirsEL)
+		}
+		if baseEL, baseOK, _ := r.ReadPersistedEntityList(*baseEntry); baseOK {
+			return merge.MergeEntityLists(path, baseEL.Source, oursEL.Source, theirsEL.Source, baseEL, oursEL, theirsEL)
+		}
+	}
+
+	var baseData []byte
+	var err error
+	if baseEntry != nil {
+		baseData, err = r.readBlobData(baseEntry.BlobHash)
+		if err != nil {
+			return nil, err
+		}
+	}
+	oursData, err := r.readBlobData(oursEntry.BlobHash)
+	if err != nil {
+		return nil, err
+	}
+	theirsData, err := r.readBlobData(theirsEntry.BlobHash)
+	if err != nil {
+		return nil, err
+	}
+	return merge.MergeFiles(path, baseData, oursData, theirsData)
 }
 
 // conflictDetailsString returns a comma-separated string of conflicted paths

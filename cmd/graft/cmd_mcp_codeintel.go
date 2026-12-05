@@ -7,16 +7,16 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/odvcencio/graft/pkg/coord"
+	"github.com/odvcencio/graft/pkg/codegraph"
 	"github.com/odvcencio/graft/pkg/entity"
 )
 
-// mcpCodeintelToolDefs returns tool definitions for code intelligence.
+// mcpCodeintelToolDefs returns Layer 1 VCS code-intelligence MCP tools.
 func mcpCodeintelToolDefs() []mcpTool {
 	return []mcpTool{
 		{
 			Name:        "graft_ci_entities",
-			Description: "Extract structural entities (functions, types, classes, methods) from a source file using tree-sitter. Returns each entity's name, kind, signature, and line range.",
+			Description: "Extract structural entities (functions, types, classes, methods, sub-chunks) from a source file using tree-sitter. Returns each entity's name, kind, signature, and line range.",
 			InputSchema: mcpSchema{
 				Properties: map[string]mcpProperty{
 					"file": {Type: "string", Description: "file path relative to repo root (required)"},
@@ -26,11 +26,11 @@ func mcpCodeintelToolDefs() []mcpTool {
 		},
 		{
 			Name:        "graft_ci_symbols",
-			Description: "Search for symbol definitions by name substring across the repository working tree. Returns matching declarations with file, line, kind, and signature.",
+			Description: "Search for symbol definitions by name substring across the repository working tree across 206 languages. Returns matching declarations with file, line, kind, and signature.",
 			InputSchema: mcpSchema{
 				Properties: map[string]mcpProperty{
 					"pattern": {Type: "string", Description: "name substring to search for, case-insensitive (required)"},
-					"kind":    {Type: "string", Description: "filter by entity kind: function, type, method, var, const (optional)"},
+					"kind":    {Type: "string", Description: "filter by entity kind: function, type, method, var, const, class, struct, interface (optional)"},
 					"limit":   {Type: "string", Description: "max results (default 50)"},
 				},
 				Required: []string{"pattern"},
@@ -38,7 +38,7 @@ func mcpCodeintelToolDefs() []mcpTool {
 		},
 		{
 			Name:        "graft_ci_references",
-			Description: "Find all call sites and references to a qualified symbol name. Returns file, line, and enclosing function for each reference. Builds xref index on first call.",
+			Description: "Find all call sites and references to a qualified symbol name. Returns file, line, and enclosing function for each reference.",
 			InputSchema: mcpSchema{
 				Properties: map[string]mcpProperty{
 					"name": {Type: "string", Description: "qualified symbol name, e.g. 'module/pkg.Function' (required)"},
@@ -48,10 +48,10 @@ func mcpCodeintelToolDefs() []mcpTool {
 		},
 		{
 			Name:        "graft_ci_exports",
-			Description: "List all exported (public) symbols from a Go package. Shows functions, types, vars, and consts with their signatures.",
+			Description: "List all exported (public) symbols from a package or module directory across Go, Rust, TypeScript, Python, Java, and more.",
 			InputSchema: mcpSchema{
 				Properties: map[string]mcpProperty{
-					"package": {Type: "string", Description: "package directory relative to repo root, e.g. 'pkg/coord' (required)"},
+					"package": {Type: "string", Description: "package directory relative to repo root, e.g. 'pkg/codegraph' (required)"},
 				},
 				Required: []string{"package"},
 			}.toMap(),
@@ -68,10 +68,10 @@ func mcpCodeintelToolDefs() []mcpTool {
 		},
 		{
 			Name:        "graft_ci_context",
-			Description: "Assemble a token-budgeted context window for an entity: its body, the symbols it depends on, and the entities that depend on it. Dependency edges come from the Go cross-package xref index. Use this to give an agent focused, budget-bounded context about one function/method.",
+			Description: "Assemble a token-budgeted context window for an entity: its body, the symbols it depends on, and the entities that depend on it.",
 			InputSchema: mcpSchema{
 				Properties: map[string]mcpProperty{
-					"entity": {Type: "string", Description: "selector <path::entity>, where entity is a name or identity key, e.g. 'pkg/coord/xref.go::BuildXrefIndex' (required)"},
+					"entity": {Type: "string", Description: "selector <path::entity>, where entity is a name or identity key (required)"},
 					"budget": {Type: "string", Description: "approximate token budget (default 2000)"},
 				},
 				Required: []string{"entity"},
@@ -80,7 +80,6 @@ func mcpCodeintelToolDefs() []mcpTool {
 	}
 }
 
-// mcpDispatchCodeintelTool routes a code intelligence tool call to its handler.
 func mcpDispatchCodeintelTool(name string, args map[string]any) (any, error) {
 	switch name {
 	case "graft_ci_entities":
@@ -100,8 +99,6 @@ func mcpDispatchCodeintelTool(name string, args map[string]any) (any, error) {
 	}
 }
 
-// mcpToolCIContext exposes `graft context` as an MCP tool, returning the
-// token-budgeted EntityContextResult for the given selector.
 func mcpToolCIContext(args map[string]any) (any, error) {
 	selector := mcpArgString(args, "entity")
 	if selector == "" {
@@ -116,8 +113,6 @@ func mcpToolCIContext(args map[string]any) (any, error) {
 	}
 	return buildContext(selector, budget)
 }
-
-// --- Tool implementations ---
 
 type ciEntity struct {
 	Name      string `json:"name,omitempty"`
@@ -142,7 +137,6 @@ func mcpToolCIEntities(args map[string]any) (any, error) {
 	}
 
 	absPath := filepath.Join(r.RootDir, file)
-	// Prevent path traversal.
 	if !strings.HasPrefix(absPath, r.RootDir+string(filepath.Separator)) && absPath != r.RootDir {
 		return nil, fmt.Errorf("file path escapes repository root")
 	}
@@ -211,76 +205,23 @@ func mcpToolCISymbols(args map[string]any) (any, error) {
 		return nil, fmt.Errorf("open repo: %w", err)
 	}
 
-	patternLower := strings.ToLower(pattern)
-	var matches []ciSymbolMatch
+	defs, err := codegraph.SearchSymbols(r, pattern, kindFilter, limit)
+	if err != nil {
+		return nil, err
+	}
 
-	err = filepath.Walk(r.RootDir, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		base := filepath.Base(path)
-		if info.IsDir() {
-			if strings.HasPrefix(base, ".") || base == "vendor" || base == "node_modules" || base == "testdata" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		// Skip files that tree-sitter can't parse.
-		ext := filepath.Ext(path)
-		switch ext {
-		case ".go", ".js", ".ts", ".jsx", ".tsx", ".py", ".rs", ".c", ".h", ".cpp", ".hpp", ".java", ".rb", ".cs":
-			// supported
-		default:
-			return nil
-		}
-		if len(matches) >= limit {
-			return filepath.SkipAll
-		}
-
-		relPath, err := filepath.Rel(r.RootDir, path)
-		if err != nil {
-			return nil
-		}
-		relPath = filepath.ToSlash(relPath)
-
-		source, err := os.ReadFile(path)
-		if err != nil {
-			return nil
-		}
-
-		el, err := entity.Extract(relPath, source)
-		if err != nil {
-			return nil
-		}
-
-		for _, e := range el.Entities {
-			if e.Kind != entity.KindDeclaration || e.Name == "" {
-				continue
-			}
-			if !strings.Contains(strings.ToLower(e.Name), patternLower) {
-				continue
-			}
-			if kindFilter != "" && !matchesKindFilter(e, kindFilter) {
-				continue
-			}
-			matches = append(matches, ciSymbolMatch{
-				Name:      e.Name,
-				Kind:      e.Kind.String(),
-				DeclKind:  e.DeclKind,
-				Receiver:  e.Receiver,
-				Signature: e.Signature,
-				File:      relPath,
-				StartLine: e.StartLine,
-				EndLine:   e.EndLine,
-			})
-			if len(matches) >= limit {
-				return filepath.SkipAll
-			}
-		}
-		return nil
-	})
-	if err != nil && err != filepath.SkipAll {
-		return nil, fmt.Errorf("walk repo: %w", err)
+	matches := make([]ciSymbolMatch, 0, len(defs))
+	for _, d := range defs {
+		matches = append(matches, ciSymbolMatch{
+			Name:      d.Name,
+			Kind:      "declaration",
+			DeclKind:  d.DeclKind,
+			Receiver:  d.Receiver,
+			Signature: d.Signature,
+			File:      d.File,
+			StartLine: d.StartLine,
+			EndLine:   d.EndLine,
+		})
 	}
 
 	return mcpVersionedMap(map[string]any{
@@ -290,64 +231,24 @@ func mcpToolCISymbols(args map[string]any) (any, error) {
 	}), nil
 }
 
-func matchesKindFilter(e entity.Entity, filter string) bool {
-	switch strings.ToLower(filter) {
-	case "function", "func":
-		return e.DeclKind == "function_declaration" || e.DeclKind == "function_definition" || e.DeclKind == "function_item"
-	case "type":
-		return e.DeclKind == "type_declaration" || e.DeclKind == "type_spec"
-	case "method":
-		return e.DeclKind == "method_declaration" || e.DeclKind == "method_definition"
-	case "var":
-		return e.DeclKind == "var_declaration"
-	case "const":
-		return e.DeclKind == "const_declaration"
-	case "class":
-		return e.DeclKind == "class_declaration" || e.DeclKind == "class_definition"
-	case "struct":
-		return e.DeclKind == "struct_item" || e.DeclKind == "struct_declaration"
-	case "interface":
-		return e.DeclKind == "interface_declaration"
-	}
-	return strings.Contains(strings.ToLower(e.DeclKind), strings.ToLower(filter))
-}
-
-func loadOrBuildXrefIndex(c *coord.Coordinator) (*coord.XrefIndex, error) {
-	idx, err := c.LoadXrefIndex()
-	if err != nil {
-		modulePath := ""
-		gomodPath := filepath.Join(c.Repo.RootDir, "go.mod")
-		if deps, parseErr := coord.ParseGoModDeps(gomodPath); parseErr == nil {
-			modulePath = deps.Module
-		}
-		idx, err = coord.BuildXrefIndex(c.Repo.RootDir, modulePath)
-		if err != nil {
-			return nil, fmt.Errorf("build xref index: %w", err)
-		}
-		_ = c.SaveXrefIndex(idx)
-	}
-	return idx, nil
-}
-
 func mcpToolCIReferences(args map[string]any) (any, error) {
 	name := mcpArgString(args, "name")
 	if name == "" {
 		return nil, fmt.Errorf("name is required")
 	}
 
-	c, _, err := openCoordinator()
+	r, err := openRepo(".")
 	if err != nil {
 		return nil, err
 	}
 
-	idx, err := loadOrBuildXrefIndex(c)
+	idx, err := codegraph.LoadOrBuildXrefIndex(r)
 	if err != nil {
 		return nil, err
 	}
 
 	sites, ok := idx.Refs[name]
 	if !ok {
-		// Try partial match.
 		var partialMatches []string
 		nameLower := strings.ToLower(name)
 		for key := range idx.Refs {
@@ -359,15 +260,14 @@ func mcpToolCIReferences(args map[string]any) (any, error) {
 			return mcpVersionedMap(map[string]any{
 				"name":       name,
 				"count":      0,
-				"references": []coord.XrefCallSite{},
+				"references": []codegraph.XrefCallSite{},
 			}), nil
 		}
 		sort.Strings(partialMatches)
-		// Return partial matches as suggestions.
 		return mcpVersionedMap(map[string]any{
 			"name":        name,
 			"count":       0,
-			"references":  []coord.XrefCallSite{},
+			"references":  []codegraph.XrefCallSite{},
 			"suggestions": partialMatches,
 		}), nil
 	}
@@ -384,26 +284,20 @@ func mcpToolCIExports(args map[string]any) (any, error) {
 	if pkg == "" {
 		return nil, fmt.Errorf("package is required")
 	}
-	// Normalize path separators.
 	pkg = filepath.ToSlash(strings.TrimSuffix(pkg, "/"))
 
-	c, _, err := openCoordinator()
+	r, err := openRepo(".")
 	if err != nil {
 		return nil, err
 	}
 
-	idx, err := c.LoadExportIndex()
+	idx, err := codegraph.LoadOrBuildExportIndex(r)
 	if err != nil {
-		idx, err = coord.BuildExportIndex(c.Repo)
-		if err != nil {
-			return nil, fmt.Errorf("build export index: %w", err)
-		}
-		_ = c.SaveExportIndex(idx)
+		return nil, fmt.Errorf("build export index: %w", err)
 	}
 
 	exports, ok := idx.Packages[pkg]
 	if !ok {
-		// Try to find a matching package.
 		var candidates []string
 		for p := range idx.Packages {
 			if strings.HasSuffix(p, pkg) || strings.Contains(p, pkg) {
@@ -414,7 +308,7 @@ func mcpToolCIExports(args map[string]any) (any, error) {
 			return mcpVersionedMap(map[string]any{
 				"package": pkg,
 				"count":   0,
-				"exports": map[string]coord.ExportedEntity{},
+				"exports": map[string]codegraph.ExportedEntity{},
 			}), nil
 		}
 		if len(candidates) == 1 {
@@ -424,7 +318,7 @@ func mcpToolCIExports(args map[string]any) (any, error) {
 			return mcpVersionedMap(map[string]any{
 				"package":    pkg,
 				"count":      0,
-				"exports":    map[string]coord.ExportedEntity{},
+				"exports":    map[string]codegraph.ExportedEntity{},
 				"candidates": candidates,
 			}), nil
 		}
@@ -449,12 +343,12 @@ func mcpToolCICallers(args map[string]any) (any, error) {
 		return nil, fmt.Errorf("name is required")
 	}
 
-	c, _, err := openCoordinator()
+	r, err := openRepo(".")
 	if err != nil {
 		return nil, err
 	}
 
-	idx, err := loadOrBuildXrefIndex(c)
+	idx, err := codegraph.LoadOrBuildXrefIndex(r)
 	if err != nil {
 		return nil, err
 	}
@@ -468,7 +362,6 @@ func mcpToolCICallers(args map[string]any) (any, error) {
 		}), nil
 	}
 
-	// Group by calling entity.
 	grouped := make(map[string]*ciCaller)
 	for _, site := range sites {
 		key := site.File + ":" + site.Entity

@@ -78,6 +78,10 @@ func TestOnCommit(t *testing.T) {
 	if events[0].AgentID != id {
 		t.Errorf("feed event agent ID = %q, want %q", events[0].AgentID, id)
 	}
+	remainingClaims, _ := c.ListClaims()
+	if len(remainingClaims) != 0 {
+		t.Errorf("expected editing claim on Foo to be auto-released after OnCommit, got %d claims", len(remainingClaims))
+	}
 }
 
 func TestShouldAutoPush(t *testing.T) {

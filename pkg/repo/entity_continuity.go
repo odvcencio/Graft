@@ -17,12 +17,14 @@ type entityLocator struct {
 }
 
 type trackedEntity struct {
-	Locator   entityLocator
-	Kind      entity.EntityKind
-	DeclKind  string
-	Receiver  string
-	Signature string
-	BodyHash  string
+	Locator       entityLocator
+	Kind          entity.EntityKind
+	DeclKind      string
+	Receiver      string
+	Signature     string
+	SignatureHash string
+	SkeletonHash  string
+	BodyHash      string
 }
 
 type commitEntityCache struct {
@@ -74,18 +76,24 @@ func (r *Repo) entitiesAtPath(cache *commitEntityCache, commitHash object.Hash, 
 	}
 	cache.pathExists[relPath] = true
 
-	blob, err := r.Store.ReadBlob(entry.BlobHash)
-	if err != nil {
-		return nil, true, fmt.Errorf("read blob %s (%s): %w", entry.BlobHash, relPath, err)
-	}
-
-	el, err := entity.Extract(relPath, blob.Data)
-	if err != nil {
-		return nil, true, &entityExtractionError{
-			commitHash: commitHash,
-			relPath:    relPath,
-			cause:      err,
+	var el *entity.EntityList
+	if persisted, ok, err := r.ReadPersistedEntityList(entry); err == nil && ok {
+		el = persisted
+	} else {
+		blob, err := r.Store.ReadBlob(entry.BlobHash)
+		if err != nil {
+			return nil, true, fmt.Errorf("read blob %s (%s): %w", entry.BlobHash, relPath, err)
 		}
+
+		extracted, err := entity.Extract(relPath, blob.Data)
+		if err != nil {
+			return nil, true, &entityExtractionError{
+				commitHash: commitHash,
+				relPath:    relPath,
+				cause:      err,
+			}
+		}
+		el = extracted
 	}
 
 	entities := make([]trackedEntity, 0, len(el.Entities))
@@ -96,11 +104,13 @@ func (r *Repo) entitiesAtPath(cache *commitEntityCache, commitHash object.Hash, 
 				Path: relPath,
 				Key:  ent.IdentityKey(),
 			},
-			Kind:      ent.Kind,
-			DeclKind:  ent.DeclKind,
-			Receiver:  ent.Receiver,
-			Signature: ent.Signature,
-			BodyHash:  ent.BodyHash,
+			Kind:          ent.Kind,
+			DeclKind:      ent.DeclKind,
+			Receiver:      ent.Receiver,
+			Signature:     ent.Signature,
+			SignatureHash: ent.SignatureHash,
+			SkeletonHash:  ent.SkeletonHash,
+			BodyHash:      ent.BodyHash,
 		})
 	}
 
@@ -151,6 +161,9 @@ func (r *Repo) resolveParentEntity(current *trackedEntity, parentHash object.Has
 		if match, ok := uniqueBodyContinuityMatch(samePathEntities, current); ok {
 			return match, true, nil
 		}
+		if match, ok := uniqueSkeletonContinuityMatch(samePathEntities, current); ok {
+			return match, true, nil
+		}
 		if match, ok := uniqueSignatureContinuityMatch(samePathEntities, current); ok {
 			return match, true, nil
 		}
@@ -192,6 +205,9 @@ func (r *Repo) resolveParentEntity(current *trackedEntity, parentHash object.Has
 	if match, ok := uniqueBodyContinuityMatch(candidates, current); ok {
 		return match, true, nil
 	}
+	if match, ok := uniqueSkeletonContinuityMatch(candidates, current); ok {
+		return match, true, nil
+	}
 	if match, ok := uniqueSignatureContinuityMatch(candidates, current); ok {
 		return match, true, nil
 	}
@@ -211,6 +227,32 @@ func uniqueBodyContinuityMatch(candidates []trackedEntity, current *trackedEntit
 			continue
 		}
 		if candidate.BodyHash != current.BodyHash {
+			continue
+		}
+		if match != nil {
+			return nil, false
+		}
+		candidateCopy := candidate
+		match = &candidateCopy
+	}
+	if match == nil {
+		return nil, false
+	}
+	return match, true
+}
+
+func uniqueSkeletonContinuityMatch(candidates []trackedEntity, current *trackedEntity) (*trackedEntity, bool) {
+	if current == nil || current.SkeletonHash == "" {
+		return nil, false
+	}
+
+	var match *trackedEntity
+	for i := range candidates {
+		candidate := candidates[i]
+		if !declarationContinuityComparable(candidate, current) {
+			continue
+		}
+		if candidate.SkeletonHash == "" || candidate.SkeletonHash != current.SkeletonHash {
 			continue
 		}
 		if match != nil {

@@ -114,3 +114,26 @@ func TestApplyDeltaRejectsTruncatedCopyInstruction(t *testing.T) {
 		t.Fatalf("error = %q, want to contain %q", err.Error(), "delta copy")
 	}
 }
+
+func TestBuildDeltaCopyCompressionAndRoundTrip(t *testing.T) {
+	prefix := bytes.Repeat([]byte("func ProcessItem(idx int) int { return idx * 3 + 7 }\n"), 40)
+	suffix := bytes.Repeat([]byte("// trailing helper block with shared context lines\n"), 40)
+
+	base := append(append([]byte(nil), prefix...), suffix...)
+	target := append(append(append([]byte(nil), prefix...), []byte("\t// inserted 1-line fix\n")...), suffix...)
+
+	insertOnly := buildInsertOnlyDelta(base, target)
+	copyDelta := buildDelta(base, target)
+
+	got, err := applyDelta(base, copyDelta)
+	if err != nil {
+		t.Fatalf("applyDelta(buildDelta): %v", err)
+	}
+	if !bytes.Equal(got, target) {
+		t.Fatalf("buildDelta round-trip mismatch: got %d bytes, want %d bytes", len(got), len(target))
+	}
+	if len(copyDelta)*10 >= len(insertOnly) {
+		t.Fatalf("expected >=10x delta compression on small edit: copyDelta=%d bytes vs insertOnly=%d bytes",
+			len(copyDelta), len(insertOnly))
+	}
+}
