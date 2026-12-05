@@ -1,6 +1,6 @@
 module github.com/odvcencio/graft
 
-go 1.25.0
+go 1.25.1
 
 require (
 	github.com/BurntSushi/toml v1.6.0
@@ -11,6 +11,7 @@ require (
 	golang.org/x/crypto v0.46.0
 	m31labs.dev/arbiter v1.9.0
 	m31labs.dev/canopy v0.18.0
+	m31labs.dev/turboquant v0.3.0
 )
 
 require (

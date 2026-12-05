@@ -18,6 +18,8 @@ func newLogCmd() *cobra.Command {
 	var all bool
 	var graph bool
 	var jsonFlag bool
+	var semanticDrift bool
+	var minDrift float32
 
 	cmd := &cobra.Command{
 		Use:   "log",
@@ -47,6 +49,48 @@ func newLogCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
+			}
+
+			if semanticDrift {
+				opts := repo.SemanticDriftOptions{
+					Limit:    limit,
+					MinDrift: minDrift,
+				}
+				if strings.TrimSpace(entitySelector) != "" {
+					selector, err := parseLogEntitySelector(entitySelector)
+					if err != nil {
+						return err
+					}
+					opts.EntityPath = selector.Path
+					opts.EntityKey = selector.Key
+				}
+				entries, err := r.LogSemanticDrift(cmd.Context(), headHash, opts)
+				if err != nil {
+					return err
+				}
+				if jsonFlag {
+					return writeJSON(cmd.OutOrStdout(), map[string]any{
+						"commits": entries,
+					})
+				}
+				out := cmd.OutOrStdout()
+				for _, entry := range entries {
+					if oneline {
+						fmt.Fprintf(out, "%s drift=%.3f (avg=%.3f chunks=%d) %s\n",
+							shortHash(entry.Hash), entry.MaxDrift, entry.AvgDrift, entry.ChangedCount, strings.TrimSpace(entry.Commit.Message))
+						continue
+					}
+					fmt.Fprintf(out, "commit %s  [max-drift=%.3f avg=%.3f min-cos=%.3f chunks=%d]\n",
+						entry.Hash, entry.MaxDrift, entry.AvgDrift, entry.MinCosine, entry.ChangedCount)
+					fmt.Fprintf(out, "Author: %s\n", entry.Commit.Author)
+					fmt.Fprintf(out, "Date:   %s\n", time.Unix(entry.Commit.Timestamp, 0).Format("2006-01-02 15:04:05"))
+					fmt.Fprintf(out, "\n    %s\n", entry.Commit.Message)
+					for _, ch := range entry.TopChunks {
+						fmt.Fprintf(out, "      - %s::%s (drift=%.3f cos=%.3f)\n", ch.Path, ch.Name, ch.SemanticDrift, ch.CosineSim)
+					}
+					fmt.Fprintln(out)
+				}
+				return nil
 			}
 
 			if strings.TrimSpace(entitySelector) != "" {
@@ -194,6 +238,8 @@ func newLogCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&all, "all", false, "show commits from all branches and tags")
 	cmd.Flags().BoolVar(&graph, "graph", false, "draw an ASCII commit graph alongside the log")
 	cmd.Flags().BoolVar(&jsonFlag, "json", false, "output in JSON format")
+	cmd.Flags().BoolVar(&semanticDrift, "semantic-drift", false, "annotate/filter commits by TurboQuant chunk semantic drift")
+	cmd.Flags().Float32Var(&minDrift, "min-drift", 0, "minimum per-commit semantic drift threshold (with --semantic-drift)")
 
 	return cmd
 }

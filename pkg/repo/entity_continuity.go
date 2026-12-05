@@ -1,6 +1,7 @@
 package repo
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/odvcencio/graft/pkg/entity"
 	"github.com/odvcencio/graft/pkg/object"
+	"github.com/odvcencio/graft/pkg/tqindex"
 )
 
 type entityLocator struct {
@@ -18,6 +20,7 @@ type entityLocator struct {
 
 type trackedEntity struct {
 	Locator       entityLocator
+	Name          string
 	Kind          entity.EntityKind
 	DeclKind      string
 	Receiver      string
@@ -25,6 +28,7 @@ type trackedEntity struct {
 	SignatureHash string
 	SkeletonHash  string
 	BodyHash      string
+	Body          string
 	BodyLen       int
 	BodyLines     int
 }
@@ -106,6 +110,7 @@ func (r *Repo) entitiesAtPath(cache *commitEntityCache, commitHash object.Hash, 
 				Path: relPath,
 				Key:  ent.IdentityKey(),
 			},
+			Name:          ent.Name,
 			Kind:          ent.Kind,
 			DeclKind:      ent.DeclKind,
 			Receiver:      ent.Receiver,
@@ -113,6 +118,7 @@ func (r *Repo) entitiesAtPath(cache *commitEntityCache, commitHash object.Hash, 
 			SignatureHash: ent.SignatureHash,
 			SkeletonHash:  ent.SkeletonHash,
 			BodyHash:      ent.BodyHash,
+			Body:          string(ent.Body),
 			BodyLen:       len(strings.TrimSpace(string(ent.Body))),
 			BodyLines:     strings.Count(string(ent.Body), "\n") + 1,
 		})
@@ -171,6 +177,9 @@ func (r *Repo) resolveParentEntity(current *trackedEntity, parentHash object.Has
 		if match, ok := uniqueSignatureContinuityMatch(samePathEntities, current); ok {
 			return match, true, nil
 		}
+		if match, ok := uniqueSemanticContinuityMatch(samePathEntities, current); ok {
+			return match, true, nil
+		}
 	}
 
 	if len(changedPaths) == 0 {
@@ -215,8 +224,72 @@ func (r *Repo) resolveParentEntity(current *trackedEntity, parentHash object.Has
 	if match, ok := uniqueSignatureContinuityMatch(candidates, current); ok {
 		return match, true, nil
 	}
+	if match, ok := uniqueSemanticContinuityMatch(candidates, current); ok {
+		return match, true, nil
+	}
 
 	return nil, false, nil
+}
+
+const (
+	semanticContinuityMinCosine float32 = 0.82
+	semanticContinuityMinMargin float32 = 0.05
+)
+
+func uniqueSemanticContinuityMatch(candidates []trackedEntity, current *trackedEntity) (*trackedEntity, bool) {
+	if current == nil || len(candidates) == 0 || current.Body == "" {
+		return nil, false
+	}
+	emb := tqindex.NewStructuralEmbedder()
+	ctx := context.Background()
+	curVec, err := emb.EmbedChunk(ctx, tqindex.ChunkInput{
+		Path:        current.Locator.Path,
+		IdentityKey: current.Locator.Key,
+		Name:        current.Name,
+		DeclKind:    current.DeclKind,
+		Signature:   current.Signature,
+		Body:        current.Body,
+	})
+	if err != nil {
+		return nil, false
+	}
+
+	bestIdx := -1
+	bestCos := float32(-1)
+	secondCos := float32(-1)
+	for i := range candidates {
+		cand := candidates[i]
+		if !declarationContinuityComparable(cand, current) || cand.Body == "" {
+			continue
+		}
+		candVec, err := emb.EmbedChunk(ctx, tqindex.ChunkInput{
+			Path:        cand.Locator.Path,
+			IdentityKey: cand.Locator.Key,
+			Name:        cand.Name,
+			DeclKind:    cand.DeclKind,
+			Signature:   cand.Signature,
+			Body:        cand.Body,
+		})
+		if err != nil {
+			continue
+		}
+		_, cos := tqindex.ComputeDrift(curVec, candVec)
+		if cos > bestCos {
+			secondCos = bestCos
+			bestCos = cos
+			bestIdx = i
+		} else if cos > secondCos {
+			secondCos = cos
+		}
+	}
+	if bestIdx < 0 || bestCos < semanticContinuityMinCosine {
+		return nil, false
+	}
+	if secondCos >= semanticContinuityMinCosine && bestCos-secondCos < semanticContinuityMinMargin {
+		return nil, false
+	}
+	match := candidates[bestIdx]
+	return &match, true
 }
 
 func uniqueBodyContinuityMatch(candidates []trackedEntity, current *trackedEntity) (*trackedEntity, bool) {

@@ -56,3 +56,5 @@ m31labs.dev/arbiter v1.9.0 h1:U+Rh7UgA1qk8htwqAdU0/UbW8ie47GCtSm9PNDKRJcQ=
 m31labs.dev/arbiter v1.9.0/go.mod h1:Bc4omuOfit6yqEmJqNIVjWBNWMYYq94JVBDwGi2215E=
 m31labs.dev/canopy v0.18.0 h1:XiD/T4hZxuf26te9W8o9RHXvoz8Qb6EQOFHJyuKbJJ0=
 m31labs.dev/canopy v0.18.0/go.mod h1:EPxYZ7y0ZEIYAyGy6E1QmnCAEE9DNwgJ1KWUVvG1G9I=
+m31labs.dev/turboquant v0.3.0 h1:5G8rpqaK725XlEzuS84h92jYaBlkzh9qMipoCsZW2nY=
+m31labs.dev/turboquant v0.3.0/go.mod h1:7nkx3Sf/xgz/6V992ePuUpXTN6HyWL+2ueOGCEdlg84=

@@ -2,6 +2,7 @@ package repo
 
 import (
 	"errors"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/odvcencio/graft/pkg/object"
+	"github.com/odvcencio/graft/pkg/tqindex"
 	"github.com/odvcencio/graft/pkg/userconfig"
 )
 
@@ -233,6 +235,18 @@ func (r *Repo) commitWithOptions(message, author string, opts CommitOptions) (co
 	r.invalidateStatusCache()
 	r.InvalidateMergeBaseCache()
 
+	// Incrementally index changed declaration chunks into the GTQV TurboQuant
+	// vector store (synchronous Tier-0, offline, zero network latency).
+	if r.IsChunkStoreEnabled() {
+		var parentTreeHash object.Hash
+		if len(commitObj.Parents) > 0 && commitObj.Parents[0] != "" {
+			if pc, pErr := r.Store.ReadCommit(commitObj.Parents[0]); pErr == nil {
+				parentTreeHash = pc.TreeHash
+			}
+		}
+		_, _ = r.IndexTreeVectors(context.Background(), treeHash, parentTreeHash, tqindex.NewStructuralEmbedder())
+	}
+
 	// 7. Mirror to git if a colocated .git/ directory exists.
 	r.GitShadowCommit(message, author, false)
 	r.recordGitShadowCommit(commitHash)
@@ -391,6 +405,18 @@ func (r *Repo) commitAmendWithOptions(message, author string, opts CommitOptions
 
 	r.invalidateStatusCache()
 	r.InvalidateMergeBaseCache()
+
+	// Incrementally index changed declaration chunks into the GTQV TurboQuant
+	// vector store (synchronous Tier-0, offline, zero network latency).
+	if r.IsChunkStoreEnabled() {
+		var parentTreeHash object.Hash
+		if len(commitObj.Parents) > 0 && commitObj.Parents[0] != "" {
+			if pc, pErr := r.Store.ReadCommit(commitObj.Parents[0]); pErr == nil {
+				parentTreeHash = pc.TreeHash
+			}
+		}
+		_, _ = r.IndexTreeVectors(context.Background(), treeHash, parentTreeHash, tqindex.NewStructuralEmbedder())
+	}
 
 	r.GitShadowCommit(message, author, true)
 	r.recordGitShadowCommit(commitHash)
