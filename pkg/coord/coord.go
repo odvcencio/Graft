@@ -213,9 +213,10 @@ func (c *Coordinator) OnCommit(commitHash object.Hash, workspaces map[string]str
 	var changes []EntityChange
 	if len(commit.Parents) > 0 {
 		parentCommit, err := c.Repo.Store.ReadCommit(commit.Parents[0])
-		if err == nil {
-			changes = c.diffTrees(parentCommit.TreeHash, commit.TreeHash)
+		if err != nil {
+			return fmt.Errorf("read parent commit %s: %w", commit.Parents[0], err)
 		}
+		changes = c.diffTrees(parentCommit.TreeHash, commit.TreeHash)
 	}
 	// If no parent (initial commit), treat all entities as added
 	if len(commit.Parents) == 0 {
@@ -230,16 +231,22 @@ func (c *Coordinator) OnCommit(commitHash object.Hash, workspaces map[string]str
 
 	// Release editing claims on committed entities before publishing the commit
 	// event so peers reacting to the feed see the locks already cleared.
-	claims, _ := c.ListClaims()
+	claims, err := c.ListClaims()
+	if err != nil {
+		return fmt.Errorf("list claims: %w", err)
+	}
 	for _, cl := range claims {
 		if cl.Agent != c.AgentID || cl.Mode != ClaimEditing {
 			continue
 		}
 		for _, change := range changes {
+			sameFile := cl.File == "" || cl.File == change.File
 			if cl.EntityKey == change.Key ||
 				cl.EntityKey == "file:"+change.File ||
-				(extractNameFromKey(cl.EntityKey) != "" && extractNameFromKey(cl.EntityKey) == extractNameFromKey(change.Key)) {
-				_ = c.ReleaseClaim(cl.EntityKeyHash)
+				(sameFile && extractNameFromKey(cl.EntityKey) != "" && extractNameFromKey(cl.EntityKey) == extractNameFromKey(change.Key)) {
+				if relErr := c.ReleaseClaim(cl.EntityKeyHash); relErr != nil {
+					return fmt.Errorf("release claim %s: %w", cl.EntityKey, relErr)
+				}
 				break
 			}
 		}
@@ -389,12 +396,10 @@ func (c *Coordinator) diffTrees(oldTree, newTree object.Hash) []EntityChange {
 		}
 		if newEntry.EntityListHash != "" || (existed && oldEntry.EntityListHash != "") {
 			var oldEL, newEL *entity.EntityList
-			if existed && oldEntry.EntityListHash != "" {
+			if existed {
 				oldEL, _, _ = c.Repo.ReadOrExtractEntityList(oldEntry)
 			}
-			if newEntry.EntityListHash != "" {
-				newEL, _, _ = c.Repo.ReadOrExtractEntityList(newEntry)
-			}
+			newEL, _, _ = c.Repo.ReadOrExtractEntityList(newEntry)
 			if entChanges := diffEntityListsForCoord(path, oldEL, newEL); len(entChanges) > 0 {
 				changes = append(changes, entChanges...)
 				continue

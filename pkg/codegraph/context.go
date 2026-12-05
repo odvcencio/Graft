@@ -107,8 +107,8 @@ type SymbolDef struct {
 }
 
 func (d SymbolDef) DisplayName() string {
-	if d.Receiver != "" {
-		return d.Receiver + "." + d.Name
+	if recv := normalizeReceiverType(d.Receiver); recv != "" {
+		return recv + "." + d.Name
 	}
 	return d.Name
 }
@@ -271,7 +271,7 @@ func BuildEntityContext(r *repo.Repo, selector string, budget int) (*EntityConte
 	}
 
 	for _, rf := range targetRefs {
-		if rf.FromEntity != target.Key || rf.Callee == target.Name {
+		if (rf.FromEntity != target.Key && !strings.HasPrefix(rf.FromEntity, target.Key+"#sub:")) || rf.Callee == target.Name {
 			continue
 		}
 		if d, found := lookupEnclosingDef(defs, rf.Callee); found {
@@ -314,7 +314,18 @@ func BuildEntityContext(r *repo.Repo, selector string, budget int) (*EntityConte
 }
 
 func resolveContextTargetAndRefs(root, file, sel string) (SymbolDef, []entity.Reference, bool) {
-	abs := filepath.Join(root, filepath.FromSlash(file))
+	cleanRoot, err := filepath.Abs(root)
+	if err != nil {
+		return SymbolDef{}, nil, false
+	}
+	abs, err := filepath.Abs(filepath.Join(cleanRoot, filepath.FromSlash(file)))
+	if err != nil {
+		return SymbolDef{}, nil, false
+	}
+	rel, err := filepath.Rel(cleanRoot, abs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return SymbolDef{}, nil, false
+	}
 	source, err := os.ReadFile(abs)
 	if err != nil {
 		return SymbolDef{}, nil, false
@@ -442,11 +453,11 @@ func lookupQualifiedDef(defs map[string][]SymbolDef, qual, modulePath string) (S
 func lookupEnclosingDef(defs map[string][]SymbolDef, encl string) (SymbolDef, bool) {
 	name, recv := encl, ""
 	if i := strings.LastIndex(encl, "."); i >= 0 {
-		recv, name = encl[:i], encl[i+1:]
+		recv, name = normalizeReceiverType(encl[:i]), encl[i+1:]
 	}
 	cands := defs[name]
 	for _, d := range cands {
-		if recv == "" || d.Receiver == recv {
+		if recv == "" || normalizeReceiverType(d.Receiver) == recv {
 			return d, true
 		}
 	}
@@ -454,6 +465,22 @@ func lookupEnclosingDef(defs map[string][]SymbolDef, encl string) (SymbolDef, bo
 		return cands[0], true
 	}
 	return SymbolDef{}, false
+}
+
+func normalizeReceiverType(recv string) string {
+	s := strings.TrimSpace(recv)
+	s = strings.TrimPrefix(s, "(")
+	s = strings.TrimSuffix(s, ")")
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return ""
+	}
+	typePart := fields[len(fields)-1]
+	typePart = strings.TrimLeft(typePart, "*")
+	if idx := strings.IndexByte(typePart, '['); idx > 0 {
+		typePart = typePart[:idx]
+	}
+	return typePart
 }
 
 func lookupDefByNameAndFile(defs map[string][]SymbolDef, name, file string) (SymbolDef, bool) {

@@ -78,6 +78,12 @@ func MergeEntityLists(path string, base, ours, theirs []byte, baseEL, oursEL, th
 		return mergeTextFallback(base, ours, theirs), nil
 	}
 
+	// Normalize sub-chunk granularity across base/ours/theirs so a declaration
+	// crossing the 120-line/4KiB threshold on one side never produces duplicate
+	// sub-chunk insertions or header-only 3-way merges.
+	norm := entity.NormalizeSubChunkGranularity(baseEL, oursEL, theirsEL)
+	baseEL, oursEL, theirsEL = norm[0], norm[1], norm[2]
+
 	matches := MatchEntities(baseEL, oursEL, theirsEL)
 
 	language := DetectLanguage(path)

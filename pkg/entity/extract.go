@@ -193,6 +193,15 @@ func extractFromBoundTree(el *EntityList, source []byte, bt *gotreesitter.BoundT
 						subLabel:   sc.label,
 					})
 				}
+				if lastEnd := subs[len(subs)-1].end; lastEnd < child.EndByte() {
+					nodes = append(nodes, classifiedNode{
+						kind:       KindInterstitial,
+						start:      lastEnd,
+						end:        child.EndByte(),
+						isSubChunk: true,
+						subKind:    "closing",
+					})
+				}
 				continue
 			}
 		}
@@ -218,6 +227,13 @@ func extractFromBoundTree(el *EntityList, source []byte, bt *gotreesitter.BoundT
 		return nil, fmt.Errorf("unsupported file type: %s", el.Path)
 	}
 	el.Entities = append(el.Entities, buildCoveringEntities(source, nodes, bt)...)
+	if el.Language != "" {
+		for i := range el.Entities {
+			if el.Entities[i].Kind == KindDeclaration {
+				el.Entities[i].SkeletonHash = ComputeSkeletonHashForLanguage(el.Language, el.Entities[i].Body)
+			}
+		}
+	}
 
 	assignIdentityOrdinals(el)
 	// Set PrevEntityKey/NextEntityKey on interstitials.
@@ -265,6 +281,10 @@ func buildCoveringEntities(source []byte, nodes []classifiedNode, bt *gotreesitt
 			e.DeclKind = bt.NodeType(cn.node)
 		} else {
 			e.DeclKind = cn.declKind
+		}
+
+		if cn.kind == KindInterstitial && cn.isSubChunk && cn.subKind != "" {
+			e.SubChunkKind = cn.subKind
 		}
 
 		// Extract name and receiver for declarations.
@@ -665,7 +685,7 @@ func assignIdentityOrdinals(el *EntityList) {
 	currentParentKey := ""
 	for i := range el.Entities {
 		ent := &el.Entities[i]
-		if ent.Kind == KindDeclaration && ent.SubChunkKind != "" && ent.ParentKey == "" {
+		if ent.SubChunkKind != "" && ent.ParentKey == "" {
 			ent.ParentKey = currentParentKey
 		}
 		base := identityBaseKey(ent)

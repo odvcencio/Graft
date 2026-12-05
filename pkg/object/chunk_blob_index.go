@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 )
 
 var chunkBlobIndexMagic = [4]byte{'G', 'C', 'B', 'I'}
@@ -18,6 +19,10 @@ const (
 	chunkBlobIndexVersion    uint16 = 1
 	chunkBlobIndexHeaderSize        = 4 + 2 + 4
 	chunkBlobEntrySize              = 32 + 32
+
+	chunkBlobLockRetryInterval = 5 * time.Millisecond
+	chunkBlobLockTimeout       = 5 * time.Second
+	chunkBlobLockStaleAge      = 30 * time.Second
 )
 
 func (s *Store) chunkBlobIndexPath() string {
@@ -29,7 +34,7 @@ func (s *Store) chunkBlobIndexPath() string {
 func (s *Store) BeginChunkBlobBatch() {
 	s.chunkBlobsMu.Lock()
 	defer s.chunkBlobsMu.Unlock()
-	s.ensureChunkBlobsLoadedLocked()
+	_ = s.ensureChunkBlobsLoadedLocked()
 	s.chunkBlobBatchDepth++
 }
 
@@ -59,11 +64,18 @@ func (s *Store) RegisterChunkBlob(blobHash, entityListHash Hash) error {
 	s.chunkBlobsMu.Lock()
 	defer s.chunkBlobsMu.Unlock()
 
-	s.ensureChunkBlobsLoadedLocked()
+	if err := s.ensureChunkBlobsLoadedLocked(); err != nil {
+		return fmt.Errorf("register chunk blob: %w", err)
+	}
 	if existing, ok := s.chunkBlobs[blobHash]; ok && existing == entityListHash {
 		return nil
 	}
 	s.chunkBlobs[blobHash] = entityListHash
+	if s.chunkBlobsPendingAdd == nil {
+		s.chunkBlobsPendingAdd = make(map[Hash]Hash)
+	}
+	s.chunkBlobsPendingAdd[blobHash] = entityListHash
+	delete(s.chunkBlobsPendingDel, blobHash)
 	if s.chunkBlobBatchDepth > 0 {
 		s.chunkBlobsDirty = true
 		return nil
@@ -79,7 +91,9 @@ func (s *Store) RegisterChunkBlobs(mappings map[Hash]Hash) error {
 	s.chunkBlobsMu.Lock()
 	defer s.chunkBlobsMu.Unlock()
 
-	s.ensureChunkBlobsLoadedLocked()
+	if err := s.ensureChunkBlobsLoadedLocked(); err != nil {
+		return fmt.Errorf("register chunk blobs: %w", err)
+	}
 	changed := false
 	for bh, elh := range mappings {
 		if ValidateHash(string(bh)) != nil || ValidateHash(string(elh)) != nil {
@@ -87,6 +101,11 @@ func (s *Store) RegisterChunkBlobs(mappings map[Hash]Hash) error {
 		}
 		if existing, ok := s.chunkBlobs[bh]; !ok || existing != elh {
 			s.chunkBlobs[bh] = elh
+			if s.chunkBlobsPendingAdd == nil {
+				s.chunkBlobsPendingAdd = make(map[Hash]Hash)
+			}
+			s.chunkBlobsPendingAdd[bh] = elh
+			delete(s.chunkBlobsPendingDel, bh)
 			changed = true
 		}
 	}
@@ -103,7 +122,11 @@ func (s *Store) RegisterChunkBlobs(mappings map[Hash]Hash) error {
 // LookupChunkBackedBlob returns the EntityListHash backing blobHash, if registered.
 func (s *Store) LookupChunkBackedBlob(blobHash Hash) (Hash, bool) {
 	s.chunkBlobsMu.Lock()
-	s.ensureChunkBlobsLoadedLocked()
+	err := s.ensureChunkBlobsLoadedLocked()
+	if err != nil {
+		s.chunkBlobsMu.Unlock()
+		return "", false
+	}
 	elh, ok := s.chunkBlobs[blobHash]
 	s.chunkBlobsMu.Unlock()
 	if !ok || elh == "" {
@@ -125,7 +148,9 @@ func (s *Store) HasChunkBackedBlob(blobHash Hash) bool {
 func (s *Store) ChunkBackedBlobCount() int {
 	s.chunkBlobsMu.Lock()
 	defer s.chunkBlobsMu.Unlock()
-	s.ensureChunkBlobsLoadedLocked()
+	if err := s.ensureChunkBlobsLoadedLocked(); err != nil {
+		return 0
+	}
 	return len(s.chunkBlobs)
 }
 
@@ -163,7 +188,9 @@ func (s *Store) reconstructBlobFromEntityList(expectedBlobHash, entityListHash H
 func (s *Store) pruneChunkBackedBlobs() error {
 	s.chunkBlobsMu.Lock()
 	defer s.chunkBlobsMu.Unlock()
-	s.ensureChunkBlobsLoadedLocked()
+	if err := s.ensureChunkBlobsLoadedLocked(); err != nil {
+		return fmt.Errorf("prune chunk-backed blobs: %w", err)
+	}
 	if len(s.chunkBlobs) == 0 {
 		return nil
 	}
@@ -171,6 +198,11 @@ func (s *Store) pruneChunkBackedBlobs() error {
 	for bh, elh := range s.chunkBlobs {
 		if !s.hasStoredObject(elh) {
 			delete(s.chunkBlobs, bh)
+			delete(s.chunkBlobsPendingAdd, bh)
+			if s.chunkBlobsPendingDel == nil {
+				s.chunkBlobsPendingDel = make(map[Hash]struct{})
+			}
+			s.chunkBlobsPendingDel[bh] = struct{}{}
 			changed = true
 		}
 	}
@@ -182,7 +214,11 @@ func (s *Store) pruneChunkBackedBlobs() error {
 
 func (s *Store) verifyChunkBackedBlobs() (int, error) {
 	s.chunkBlobsMu.Lock()
-	s.ensureChunkBlobsLoadedLocked()
+	err := s.ensureChunkBlobsLoadedLocked()
+	if err != nil {
+		s.chunkBlobsMu.Unlock()
+		return 0, fmt.Errorf("verify chunk_blobs.idx: %w", err)
+	}
 	snapshot := make(map[Hash]Hash, len(s.chunkBlobs))
 	for k, v := range s.chunkBlobs {
 		snapshot[k] = v
@@ -197,42 +233,69 @@ func (s *Store) verifyChunkBackedBlobs() (int, error) {
 	return len(snapshot), nil
 }
 
-func (s *Store) ensureChunkBlobsLoadedLocked() {
+// ensureChunkBlobsLoadedLocked loads chunk_blobs.idx if needed. It fails closed
+// when the file exists on disk but cannot be read or fails checksum validation,
+// and never discards dirty/batched in-memory updates on external mtime changes.
+func (s *Store) ensureChunkBlobsLoadedLocked() error {
+	if s.chunkBlobsDirty || s.chunkBlobBatchDepth > 0 {
+		if s.chunkBlobs == nil {
+			s.chunkBlobs = make(map[Hash]Hash)
+		}
+		return nil
+	}
+
 	idxPath := s.chunkBlobIndexPath()
 	info, err := os.Stat(idxPath)
 	if err != nil {
-		if !s.chunkBlobsLoaded {
-			s.chunkBlobs = make(map[Hash]Hash)
-			s.chunkBlobsLoaded = true
-		} else if errors.Is(err, os.ErrNotExist) && !s.chunkBlobsDirty && s.chunkBlobBatchDepth == 0 {
-			s.chunkBlobs = make(map[Hash]Hash)
-			s.chunkBlobsModTime = 0
+		if errors.Is(err, os.ErrNotExist) {
+			if !s.chunkBlobsLoaded {
+				s.chunkBlobs = make(map[Hash]Hash)
+				s.chunkBlobsLoaded = true
+			} else {
+				s.chunkBlobs = make(map[Hash]Hash)
+				s.chunkBlobsModTime = 0
+			}
+			return nil
 		}
-		return
+		return fmt.Errorf("stat chunk_blobs.idx: %w", err)
 	}
 	modTime := info.ModTime().UnixNano()
 	if s.chunkBlobsLoaded && modTime == s.chunkBlobsModTime {
-		return
+		return nil
 	}
 	data, err := os.ReadFile(idxPath)
 	if err != nil {
-		if s.chunkBlobs == nil {
-			s.chunkBlobs = make(map[Hash]Hash)
-		}
-		s.chunkBlobsLoaded = true
-		return
+		return fmt.Errorf("read chunk_blobs.idx: %w", err)
 	}
 	parsed, err := unmarshalChunkBlobIndex(data)
 	if err != nil {
-		if s.chunkBlobs == nil {
-			s.chunkBlobs = make(map[Hash]Hash)
-		}
-		s.chunkBlobsLoaded = true
-		return
+		return fmt.Errorf("parse chunk_blobs.idx: %w", err)
 	}
 	s.chunkBlobs = parsed
 	s.chunkBlobsModTime = modTime
 	s.chunkBlobsLoaded = true
+	return nil
+}
+
+func acquireChunkBlobFileLock(lockPath string) (*os.File, error) {
+	deadline := time.Now().Add(chunkBlobLockTimeout)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("chunk blob index lock: %w", err)
+		}
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > chunkBlobLockStaleAge {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("chunk blob index lock timeout: %s", lockPath)
+		}
+		time.Sleep(chunkBlobLockRetryInterval)
+	}
 }
 
 func (s *Store) flushChunkBlobsLocked() error {
@@ -241,7 +304,39 @@ func (s *Store) flushChunkBlobsLocked() error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("chunk blob index mkdir: %w", err)
 	}
-	raw, err := marshalChunkBlobIndex(s.chunkBlobs)
+
+	lockPath := idxPath + ".lock"
+	lockFile, err := acquireChunkBlobFileLock(lockPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = lockFile.Close()
+		_ = os.Remove(lockPath)
+	}()
+
+	// Re-read on-disk index under the file lock and merge pending additions/prunes
+	// so concurrent processes or Store instances never clobber each other's mappings.
+	merged := make(map[Hash]Hash, len(s.chunkBlobs))
+	if onDisk, readErr := os.ReadFile(idxPath); readErr == nil {
+		parsed, parseErr := unmarshalChunkBlobIndex(onDisk)
+		if parseErr != nil {
+			return fmt.Errorf("refusing to overwrite corrupt chunk_blobs.idx: %w", parseErr)
+		}
+		for k, v := range parsed {
+			merged[k] = v
+		}
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return fmt.Errorf("read chunk_blobs.idx under lock: %w", readErr)
+	}
+	for k := range s.chunkBlobsPendingDel {
+		delete(merged, k)
+	}
+	for k, v := range s.chunkBlobsPendingAdd {
+		merged[k] = v
+	}
+
+	raw, err := marshalChunkBlobIndex(merged)
 	if err != nil {
 		return err
 	}
@@ -268,6 +363,14 @@ func (s *Store) flushChunkBlobsLocked() error {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("chunk blob index rename: %w", err)
 	}
+	if dirF, dErr := os.Open(dir); dErr == nil {
+		_ = dirF.Sync()
+		_ = dirF.Close()
+	}
+
+	s.chunkBlobs = merged
+	s.chunkBlobsPendingAdd = nil
+	s.chunkBlobsPendingDel = nil
 	if info, statErr := os.Stat(idxPath); statErr == nil {
 		s.chunkBlobsModTime = info.ModTime().UnixNano()
 	}
@@ -324,13 +427,14 @@ func unmarshalChunkBlobIndex(data []byte) (map[Hash]Hash, error) {
 	if ver != chunkBlobIndexVersion {
 		return nil, fmt.Errorf("unsupported chunk blob index version %d", ver)
 	}
-	count := int(binary.BigEndian.Uint32(body[6:10]))
-	if chunkBlobIndexHeaderSize+count*chunkBlobEntrySize != len(body) {
+	count := uint64(binary.BigEndian.Uint32(body[6:10]))
+	bodyPayload := uint64(len(body) - chunkBlobIndexHeaderSize)
+	if bodyPayload%chunkBlobEntrySize != 0 || bodyPayload/chunkBlobEntrySize != count {
 		return nil, fmt.Errorf("chunk blob index length mismatch")
 	}
-	out := make(map[Hash]Hash, count)
+	out := make(map[Hash]Hash, int(count))
 	off := chunkBlobIndexHeaderSize
-	for i := 0; i < count; i++ {
+	for i := uint64(0); i < count; i++ {
 		bh := Hash(hex.EncodeToString(body[off : off+32]))
 		elh := Hash(hex.EncodeToString(body[off+32 : off+64]))
 		out[bh] = elh

@@ -141,3 +141,60 @@ func TestSkeletonHashAlphaEquivalence(t *testing.T) {
 		t.Fatalf("expected operator change (== to !=) to alter SkeletonHash")
 	}
 }
+
+func TestSkeletonHashLanguageAwareAndRustLifetimes(t *testing.T) {
+	// Rust lifetimes ('a) must not swallow source to the next single quote.
+	rsA := []byte("fn borrow<'a>(x: &'a str) -> &'a str { x }")
+	rsB := []byte("fn borrow<'a>(x: &'a str) -> &'a str { other_call(x) }")
+	if ComputeSkeletonHashForLanguage("rust", rsA) == ComputeSkeletonHashForLanguage("rust", rsB) {
+		t.Fatal("Rust lifetime quote swallowed body tokens and caused skeleton collision")
+	}
+
+	// JS '#' must not be treated as a line comment, while Python '#' is.
+	jsA := []byte("class C { #secret = 1; get() { return this.#secret } }")
+	jsB := []byte("class C { get() { return 0 } }")
+	if ComputeSkeletonHashForLanguage("javascript", jsA) == ComputeSkeletonHashForLanguage("javascript", jsB) {
+		t.Fatal("JS #private field was stripped as a comment")
+	}
+	pyA := []byte("def f(x):\n    # old comment\n    return x + 1\n")
+	pyB := []byte("def f(y):\n    # totally different comment\n    return y + 1\n")
+	if ComputeSkeletonHashForLanguage("python", pyA) != ComputeSkeletonHashForLanguage("python", pyB) {
+		t.Fatal("Python # comment should be ignored by skeleton hash")
+	}
+}
+
+func TestNormalizeSubChunkGranularityPreservesBytes(t *testing.T) {
+	var smallBuf, bigBuf strings.Builder
+	smallBuf.WriteString("package demo\n\nfunc Dispatch(x int) int {\n\tswitch x {\n")
+	bigBuf.WriteString("package demo\n\nfunc Dispatch(x int) int {\n\tswitch x {\n")
+	for i := 0; i < 40; i++ {
+		line := fmt.Sprintf("\tcase %d:\n\t\treturn %d\n", i, i*2)
+		smallBuf.WriteString(line)
+		bigBuf.WriteString(line)
+	}
+	for i := 40; i < 70; i++ {
+		bigBuf.WriteString(fmt.Sprintf("\tcase %d:\n\t\treturn %d\n", i, i*2))
+	}
+	smallBuf.WriteString("\tdefault:\n\t\treturn -1\n\t}\n}\n")
+	bigBuf.WriteString("\tdefault:\n\t\treturn -1\n\t}\n}\n")
+
+	smallSrc := []byte(smallBuf.String())
+	bigSrc := []byte(bigBuf.String())
+	elSmall, err := Extract("dispatch.go", smallSrc)
+	if err != nil {
+		t.Fatalf("Extract small: %v", err)
+	}
+	elBig, err := Extract("dispatch.go", bigSrc)
+	if err != nil {
+		t.Fatalf("Extract big: %v", err)
+	}
+	norm := NormalizeSubChunkGranularity(elSmall, elBig)
+	if string(Reconstruct(norm[1])) != string(bigSrc) {
+		t.Fatal("collapsed sub-chunk list did not reconstruct byte-identically")
+	}
+	for _, e := range norm[1].Entities {
+		if e.ParentKey != "" {
+			t.Fatalf("expected all sub-chunks collapsed when sibling is monolithic, found %+v", e)
+		}
+	}
+}

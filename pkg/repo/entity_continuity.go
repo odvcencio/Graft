@@ -25,6 +25,8 @@ type trackedEntity struct {
 	SignatureHash string
 	SkeletonHash  string
 	BodyHash      string
+	BodyLen       int
+	BodyLines     int
 }
 
 type commitEntityCache struct {
@@ -111,6 +113,8 @@ func (r *Repo) entitiesAtPath(cache *commitEntityCache, commitHash object.Hash, 
 			SignatureHash: ent.SignatureHash,
 			SkeletonHash:  ent.SkeletonHash,
 			BodyHash:      ent.BodyHash,
+			BodyLen:       len(strings.TrimSpace(string(ent.Body))),
+			BodyLines:     strings.Count(string(ent.Body), "\n") + 1,
 		})
 	}
 
@@ -245,11 +249,19 @@ func uniqueSkeletonContinuityMatch(candidates []trackedEntity, current *trackedE
 	if current == nil || current.SkeletonHash == "" {
 		return nil, false
 	}
+	// Guard against false-positive skeleton collisions on tiny boilerplate
+	// getters or single-field structs.
+	if current.BodyLen < 64 && current.BodyLines < 3 {
+		return nil, false
+	}
 
 	var match *trackedEntity
 	for i := range candidates {
 		candidate := candidates[i]
 		if !declarationContinuityComparable(candidate, current) {
+			continue
+		}
+		if candidate.BodyLen < 64 && candidate.BodyLines < 3 {
 			continue
 		}
 		if candidate.SkeletonHash == "" || candidate.SkeletonHash != current.SkeletonHash {

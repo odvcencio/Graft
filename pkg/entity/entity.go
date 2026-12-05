@@ -78,7 +78,7 @@ func (e *Entity) ComputeHash() {
 // IsSubChunk reports whether this entity is a sub-declaration chunk nested
 // within an oversized parent declaration.
 func (e *Entity) IsSubChunk() bool {
-	return e.SubChunkKind != ""
+	return e.Kind == KindDeclaration && e.SubChunkKind != ""
 }
 
 // IdentityKey returns the string used to match this entity across revisions.

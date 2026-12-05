@@ -201,14 +201,21 @@ func (r *Repo) buildSelectedEntityDeltaFile(
 	path, selectorLabel, entityKey string,
 	baseState, targetState cherryPickFileState,
 ) ([]byte, *entity.EntityList, *entity.EntityList, error) {
-	baseList, baseMap, err := r.extractEntityListAndMap(path, baseState)
+	baseList, _, err := r.extractEntityListAndMap(path, baseState)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("cherry-pick entity: parent %w", err)
 	}
-	_, targetMap, err := r.extractEntityListAndMap(path, targetState)
+	targetList, _, err := r.extractEntityListAndMap(path, targetState)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("cherry-pick entity: target %w", err)
 	}
+	// When selecting a parent declaration, collapse any sub-chunks under entityKey
+	// on both parent and target so the full declaration body is cherry-picked.
+	collapseKeys := map[string]bool{entityKey: true}
+	baseList = entity.CollapseSubChunks(baseList, collapseKeys)
+	targetList = entity.CollapseSubChunks(targetList, collapseKeys)
+	baseMap := entity.BuildEntityMap(baseList)
+	targetMap := entity.BuildEntityMap(targetList)
 
 	baseEnt, inBase := baseMap[entityKey]
 	targetEnt, inTarget := targetMap[entityKey]

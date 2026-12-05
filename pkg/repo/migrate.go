@@ -225,8 +225,12 @@ func (r *Repo) migrateLocked(opts MigrateOptions) (*MigrationReport, error) {
 	}
 	sort.Slice(sortedBlobs, func(i, j int) bool { return sortedBlobs[i] < sortedBlobs[j] })
 
+	storeRoot := r.CommonDir
+	if storeRoot == "" {
+		storeRoot = r.GraftDir
+	}
 	for _, bh := range sortedBlobs {
-		loosePath := filepath.Join(r.GraftDir, "objects", string(bh[:2]), string(bh[2:]))
+		loosePath := filepath.Join(storeRoot, "objects", string(bh[:2]), string(bh[2:]))
 		info, statErr := os.Stat(loosePath)
 		if statErr != nil {
 			continue

@@ -259,3 +259,124 @@ func normalizeSubChunkLabel(s string) string {
 	}
 	return out
 }
+
+// CollapseSubChunks merges any sub-chunked declarations whose parent key is in
+// collapseKeys (or all sub-chunked declarations when collapseKeys == nil) back
+// into their monolithic parent declaration while preserving byte-exact
+// Reconstruct(collapsed) == Reconstruct(el).
+func CollapseSubChunks(el *EntityList, collapseKeys map[string]bool) *EntityList {
+	if el == nil || len(el.Entities) == 0 {
+		return el
+	}
+	hasTarget := false
+	for i := range el.Entities {
+		pk := el.Entities[i].ParentKey
+		if pk != "" && (collapseKeys == nil || collapseKeys[pk]) {
+			hasTarget = true
+			break
+		}
+	}
+	if !hasTarget {
+		return el
+	}
+
+	cp := *el
+	out := make([]Entity, 0, len(el.Entities))
+	n := len(el.Entities)
+	for i := 0; i < n; {
+		ent := el.Entities[i]
+		key := ent.IdentityKey()
+		if ent.Kind == KindDeclaration && ent.ParentKey == "" && (collapseKeys == nil || collapseKeys[key]) {
+			// Find the last entity belonging to this parentKey (sub-chunks and interstitials
+			// strictly inside the declaration's original byte span).
+			lastSub := -1
+			for j := i + 1; j < n; j++ {
+				ej := el.Entities[j]
+				if ej.ParentKey == key {
+					lastSub = j
+					continue
+				}
+				if ej.Kind == KindInterstitial {
+					continue
+				}
+				break
+			}
+			if lastSub > i {
+				endIdx := lastSub
+				var combined []byte
+				for k := i; k <= endIdx; k++ {
+					combined = append(combined, el.Entities[k].Body...)
+				}
+				merged := ent
+				merged.Body = combined
+				merged.EndByte = el.Entities[endIdx].EndByte
+				if el.Entities[endIdx].EndLine > merged.EndLine {
+					merged.EndLine = el.Entities[endIdx].EndLine
+				}
+				merged.ComputeHash()
+				if el.Language != "" {
+					merged.SkeletonHash = ComputeSkeletonHashForLanguage(el.Language, merged.Body)
+				}
+				out = append(out, merged)
+				i = endIdx + 1
+				continue
+			}
+		}
+		out = append(out, ent)
+		i++
+	}
+	cp.Entities = out
+	return &cp
+}
+
+// NormalizeSubChunkGranularity ensures that any declaration parent key which is
+// sub-chunked in one EntityList and monolithic in another is collapsed back to
+// its monolithic parent across all provided lists, eliminating 120-line/4KiB
+// threshold discontinuities during 3-way merges and entity cherry-picks.
+func NormalizeSubChunkGranularity(lists ...*EntityList) []*EntityList {
+	hasSubs := make(map[string]bool)
+	for _, el := range lists {
+		if el == nil {
+			continue
+		}
+		for i := range el.Entities {
+			if pk := el.Entities[i].ParentKey; pk != "" {
+				hasSubs[pk] = true
+			}
+		}
+	}
+	if len(hasSubs) == 0 {
+		return lists
+	}
+
+	needCollapse := make(map[string]bool)
+	for _, el := range lists {
+		if el == nil {
+			continue
+		}
+		listSubs := make(map[string]bool)
+		listDecls := make(map[string]bool)
+		for i := range el.Entities {
+			e := &el.Entities[i]
+			if e.ParentKey != "" {
+				listSubs[e.ParentKey] = true
+			} else if e.Kind == KindDeclaration {
+				listDecls[e.IdentityKey()] = true
+			}
+		}
+		for pk := range hasSubs {
+			if listDecls[pk] && !listSubs[pk] {
+				needCollapse[pk] = true
+			}
+		}
+	}
+	if len(needCollapse) == 0 {
+		return lists
+	}
+
+	out := make([]*EntityList, len(lists))
+	for i, el := range lists {
+		out[i] = CollapseSubChunks(el, needCollapse)
+	}
+	return out
+}

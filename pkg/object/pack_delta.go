@@ -69,6 +69,9 @@ func decodeOfsDeltaDistance(data []byte) (uint64, int, error) {
 		if i >= len(data) {
 			return 0, 0, fmt.Errorf("ofs-delta distance truncated")
 		}
+		if i >= 10 || offset > (^uint64(0)>>7)-1 {
+			return 0, 0, fmt.Errorf("ofs-delta distance overflow")
+		}
 		c = data[i]
 		i++
 		offset = ((offset + 1) << 7) | uint64(c&0x7f)
@@ -267,7 +270,7 @@ func applyDelta(base, delta []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read base size: %w", err)
 	}
-	if int(baseSize) != len(base) {
+	if baseSize != uint64(len(base)) {
 		return nil, fmt.Errorf("delta base size mismatch: got %d want %d", baseSize, len(base))
 	}
 	resultSize, err := decodeDeltaVarint(dr)

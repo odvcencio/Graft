@@ -200,47 +200,67 @@ func LoadOrBuildXrefIndex(r *repo.Repo) (*XrefIndex, error) {
 	if deps, err := ParseGoModDeps(filepath.Join(r.RootDir, "go.mod")); err == nil {
 		modulePath = deps.Module
 	}
-	if headHash, err := r.ResolveRef("HEAD"); err == nil && headHash != "" {
-		if commit, cErr := r.Store.ReadCommit(headHash); cErr == nil && commit.TreeHash != "" {
-			cachePath := filepath.Join(cacheDir(r), fmt.Sprintf("xrefs-%s.json", commit.TreeHash))
-			if data, rErr := os.ReadFile(cachePath); rErr == nil {
-				var idx XrefIndex
-				if json.Unmarshal(data, &idx) == nil && idx.Refs != nil {
-					return &idx, nil
+	if isWorkingTreeCleanForCache(r) {
+		if headHash, err := r.ResolveRef("HEAD"); err == nil && headHash != "" {
+			if commit, cErr := r.Store.ReadCommit(headHash); cErr == nil && commit.TreeHash != "" {
+				cachePath := filepath.Join(cacheDir(r), fmt.Sprintf("xrefs-%s.json", commit.TreeHash))
+				if data, rErr := os.ReadFile(cachePath); rErr == nil {
+					var idx XrefIndex
+					if json.Unmarshal(data, &idx) == nil && idx.Refs != nil {
+						return &idx, nil
+					}
 				}
+				idx, bErr := BuildXrefIndex(r.RootDir, modulePath)
+				if bErr != nil {
+					return nil, bErr
+				}
+				_ = writeCacheJSON(cachePath, idx)
+				return idx, nil
 			}
-			idx, bErr := BuildXrefIndex(r.RootDir, modulePath)
-			if bErr != nil {
-				return nil, bErr
-			}
-			_ = writeCacheJSON(cachePath, idx)
-			return idx, nil
 		}
 	}
 	return BuildXrefIndex(r.RootDir, modulePath)
 }
 
 // LoadOrBuildRefIndex returns a cached Layer 1 RefIndex for r (keyed by HEAD
-// TreeHash when available), building and caching it on first use.
+// TreeHash when the working tree is clean), building and caching it on first use.
 func LoadOrBuildRefIndex(r *repo.Repo) (*RefIndex, error) {
-	if headHash, err := r.ResolveRef("HEAD"); err == nil && headHash != "" {
-		if commit, cErr := r.Store.ReadCommit(headHash); cErr == nil && commit.TreeHash != "" {
-			cachePath := filepath.Join(cacheDir(r), fmt.Sprintf("refindex-%s.json", commit.TreeHash))
-			if data, rErr := os.ReadFile(cachePath); rErr == nil {
-				var idx RefIndex
-				if json.Unmarshal(data, &idx) == nil && idx.ByCallee != nil {
-					return &idx, nil
+	if isWorkingTreeCleanForCache(r) {
+		if headHash, err := r.ResolveRef("HEAD"); err == nil && headHash != "" {
+			if commit, cErr := r.Store.ReadCommit(headHash); cErr == nil && commit.TreeHash != "" {
+				cachePath := filepath.Join(cacheDir(r), fmt.Sprintf("refindex-%s.json", commit.TreeHash))
+				if data, rErr := os.ReadFile(cachePath); rErr == nil {
+					var idx RefIndex
+					if json.Unmarshal(data, &idx) == nil && idx.ByCallee != nil {
+						return &idx, nil
+					}
 				}
+				idx, bErr := BuildRefIndex(r.RootDir)
+				if bErr != nil {
+					return nil, bErr
+				}
+				_ = writeCacheJSON(cachePath, idx)
+				return idx, nil
 			}
-			idx, bErr := BuildRefIndex(r.RootDir)
-			if bErr != nil {
-				return nil, bErr
-			}
-			_ = writeCacheJSON(cachePath, idx)
-			return idx, nil
 		}
 	}
 	return BuildRefIndex(r.RootDir)
+}
+
+func isWorkingTreeCleanForCache(r *repo.Repo) bool {
+	if r == nil {
+		return false
+	}
+	st, err := r.Status()
+	if err != nil {
+		return false
+	}
+	for _, e := range st {
+		if e.IndexStatus != repo.StatusClean || e.WorkStatus != repo.StatusClean {
+			return false
+		}
+	}
+	return true
 }
 
 // BuildXrefIndex scans source files under repoDir across Go and non-Go languages
@@ -367,7 +387,7 @@ func BuildXrefIndex(repoDir string, modulePath string) (*XrefIndex, error) {
 	return idx, nil
 }
 
-func resolveImportModulePath(relFile string, imp entity.ImportSpec, modulePath string) string {
+func resolveImportModulePath(relFile string, imp entity.ImportSpec, _ string) string {
 	raw := imp.From
 	if raw == "" {
 		raw = imp.Path
@@ -377,11 +397,7 @@ func resolveImportModulePath(relFile string, imp entity.ImportSpec, modulePath s
 		return ""
 	}
 	if strings.HasPrefix(raw, ".") {
-		resolved := path.Clean(path.Join(path.Dir(relFile), raw))
-		if modulePath != "" && resolved != "." && resolved != "" {
-			return modulePath + "/" + resolved
-		}
-		return resolved
+		return path.Clean(path.Join(path.Dir(relFile), raw))
 	}
 	return strings.ReplaceAll(raw, "::", "/")
 }

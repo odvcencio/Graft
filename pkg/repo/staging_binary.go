@@ -152,6 +152,9 @@ func MarshalStagingBinary(s *Staging) ([]byte, error) {
 			buf.Write(fid[:])
 		}
 		if flags&stgFlagHasDiagnostics != 0 {
+			if len(e.ExtractionDiagnostics) > 0xffff {
+				return nil, fmt.Errorf("binary index %q: too many diagnostics (%d)", p, len(e.ExtractionDiagnostics))
+			}
 			var dc [2]byte
 			binary.BigEndian.PutUint16(dc[:], uint16(len(e.ExtractionDiagnostics)))
 			buf.Write(dc[:])
@@ -190,7 +193,13 @@ func UnmarshalStagingBinary(data []byte) (*Staging, error) {
 		return nil, fmt.Errorf("unsupported binary index version %d", ver)
 	}
 
-	count := int(binary.BigEndian.Uint32(body[6:10]))
+	rawCount := binary.BigEndian.Uint32(body[6:10])
+	// Each encoded entry requires at least 2B pathLen + 1B flags + 1B mode + 1B blobTag + 1B elTag + 24B stat = 30 bytes.
+	const minEncodedEntryBytes = 30
+	if uint64(rawCount) > uint64(len(body)-stagingBinaryHeaderSize)/minEncodedEntryBytes {
+		return nil, fmt.Errorf("binary index entry count %d exceeds payload capacity (%d bytes)", rawCount, len(body)-stagingBinaryHeaderSize)
+	}
+	count := int(rawCount)
 	entriesMap := make(map[string]*StagingEntry, count)
 	if count == 0 {
 		return &Staging{Entries: entriesMap}, nil
@@ -421,14 +430,15 @@ func writeLenPrefixedString(buf *bytes.Buffer, s string) {
 }
 
 func readLenPrefixedStringFromBody(body []byte, bodyStr string, off *int) (string, error) {
-	if *off+4 > len(body) {
+	if len(body)-*off < 4 {
 		return "", fmt.Errorf("binary index string length truncated")
 	}
-	n := int(binary.BigEndian.Uint32(body[*off : *off+4]))
+	rawLen := binary.BigEndian.Uint32(body[*off : *off+4])
 	*off += 4
-	if n < 0 || *off+n > len(body) {
+	if uint64(rawLen) > uint64(len(body)-*off) {
 		return "", fmt.Errorf("binary index string payload truncated")
 	}
+	n := int(rawLen)
 	s := bodyStr[*off : *off+n]
 	*off += n
 	return s, nil

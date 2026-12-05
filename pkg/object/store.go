@@ -37,12 +37,14 @@ type Store struct {
 
 	// chunkBlobsMu guards the deduplicated chunk-backed blob manifest
 	// (BlobHash -> EntityListHash) used in RepositoryFormatVersion >= 2.
-	chunkBlobsMu        sync.Mutex
-	chunkBlobs          map[Hash]Hash
-	chunkBlobsModTime   int64
-	chunkBlobsLoaded    bool
-	chunkBlobsDirty     bool
-	chunkBlobBatchDepth int
+	chunkBlobsMu         sync.Mutex
+	chunkBlobs           map[Hash]Hash
+	chunkBlobsPendingAdd map[Hash]Hash
+	chunkBlobsPendingDel map[Hash]struct{}
+	chunkBlobsModTime    int64
+	chunkBlobsLoaded     bool
+	chunkBlobsDirty      bool
+	chunkBlobBatchDepth  int
 }
 
 // NewStore creates a Store rooted at the given directory. The objects/

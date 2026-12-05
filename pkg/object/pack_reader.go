@@ -267,7 +267,13 @@ func decodePackEntryHeaderStrict(data []byte) (PackObjectType, uint64, int, erro
 		if consumed >= len(data) {
 			return 0, 0, 0, fmt.Errorf("entry header truncated")
 		}
+		if shift >= 64 {
+			return 0, 0, 0, fmt.Errorf("entry header size overflow")
+		}
 		b = data[consumed]
+		if shift > 57 && uint64(b&0x7f) > (^uint64(0)>>shift) {
+			return 0, 0, 0, fmt.Errorf("entry header size overflow")
+		}
 		size |= uint64(b&0x7f) << shift
 		shift += 7
 		consumed++
