@@ -2,6 +2,8 @@ package coord
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -451,4 +453,206 @@ func TestDecomposeBudgetPathPrefixAndEdgeCases(t *testing.T) {
 			}
 		}
 	})
+}
+
+func buildOversizedSwitchGoSource(pkg, helperPkgImport, helperCall string) string {
+	var sb strings.Builder
+	sb.WriteString("package " + pkg + "\n\n")
+	if helperPkgImport != "" {
+		sb.WriteString("import \"" + helperPkgImport + "\"\n\n")
+	}
+	sb.WriteString("func DispatchOversizedCommand(kind int, val int) int {\n")
+	sb.WriteString("\tacc := val\n")
+	sb.WriteString("\tswitch kind {\n")
+	// 32 cases * 5 lines = >160 lines, exceeding the 120-line sub-chunk threshold.
+	for i := 0; i < 32; i++ {
+		sb.WriteString(fmt.Sprintf("\tcase %d:\n", i))
+		sb.WriteString(fmt.Sprintf("\t\tx := acc + %d\n", i+1))
+		sb.WriteString(fmt.Sprintf("\t\ty := x * %d\n", i+2))
+		sb.WriteString("\t\tacc = y - x\n")
+		if i == 31 && helperCall != "" {
+			sb.WriteString("\t\treturn " + helperCall + "(acc)\n")
+		} else {
+			sb.WriteString("\t\treturn acc\n")
+		}
+	}
+	sb.WriteString("\tdefault:\n\t\treturn acc\n\t}\n}\n")
+	return sb.String()
+}
+
+func TestDecomposeCollapsesOversizedSubChunkedDeclaration(t *testing.T) {
+	oversizedSrc := buildOversizedSwitchGoSource("dispatch", "example.com/big/pkg/helper", "helper.FinalizeResult")
+	helperSrc := "package helper\n\nfunc FinalizeResult(v int) int {\n\treturn v + 42\n}\n"
+
+	checkPlan := func(t *testing.T, plan *DecompositionPlan) {
+		t.Helper()
+		var bigChunk *ShardChunk
+		for i := range plan.Shards {
+			for j := range plan.Shards[i].Chunks {
+				if plan.Shards[i].Chunks[j].Name == "DispatchOversizedCommand" {
+					bigChunk = &plan.Shards[i].Chunks[j]
+				}
+			}
+		}
+		if bigChunk == nil {
+			t.Fatalf("DispatchOversizedCommand not found in shards: %+v", plan.Shards)
+		}
+		// Uncollapsed header stub would be < 30 tokens and EndLine < 20.
+		if bigChunk.Tokens < 300 {
+			t.Errorf("expected collapsed oversized declaration Tokens >= 300, got %d", bigChunk.Tokens)
+		}
+		if bigChunk.EndLine < 150 {
+			t.Errorf("expected collapsed oversized declaration EndLine >= 150, got %d", bigChunk.EndLine)
+		}
+		// Confirm late-body call (around line 160+) produced a syntactic edge to FinalizeResult.
+		foundSynEdge := false
+		for _, e := range plan.Edges {
+			if e.SyntacticWeight > 0 &&
+				((strings.Contains(e.From, "DispatchOversizedCommand") && strings.Contains(e.To, "FinalizeResult")) ||
+					(strings.Contains(e.To, "DispatchOversizedCommand") && strings.Contains(e.From, "FinalizeResult"))) {
+				foundSynEdge = true
+				break
+			}
+		}
+		if !foundSynEdge {
+			t.Errorf("expected syntactic edge from late-body call in oversized declaration to FinalizeResult, got edges=%+v", plan.Edges)
+		}
+	}
+
+	t.Run("committed HEAD tree", func(t *testing.T) {
+		c := newTestCoordinator(t)
+		writeAndCommitFiles(t, c, map[string]string{
+			"go.mod":                 "module example.com/big\n\ngo 1.24\n",
+			"pkg/helper/helper.go":   helperSrc,
+			"pkg/dispatch/engine.go": oversizedSrc,
+		}, "commit oversized function")
+
+		plan, err := c.Decompose(context.Background(), DecomposeOptions{NumShards: 1})
+		if err != nil {
+			t.Fatalf("Decompose committed: %v", err)
+		}
+		checkPlan(t, plan)
+	})
+
+	t.Run("unborn worktree fallback", func(t *testing.T) {
+		c := newTestCoordinator(t)
+		for rel, content := range map[string]string{
+			"go.mod":                 "module example.com/big\n\ngo 1.24\n",
+			"pkg/helper/helper.go":   helperSrc,
+			"pkg/dispatch/engine.go": oversizedSrc,
+		} {
+			abs := filepath.Join(c.Repo.RootDir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+		}
+
+		plan, err := c.Decompose(context.Background(), DecomposeOptions{NumShards: 1})
+		if err != nil {
+			t.Fatalf("Decompose worktree: %v", err)
+		}
+		checkPlan(t, plan)
+	})
+}
+
+func TestDecomposePartitionCancellationAndBoundaryKL(t *testing.T) {
+	// Build 260 synthetic nodes in 2 dense clusters with a few cross-cluster edges
+	// so boundary node selection exercises klBoundaryCap cleanly and deterministically.
+	const n = 260
+	nodes := make([]decomposeNode, n)
+	implIndices := make([]int, n)
+	for i := 0; i < n; i++ {
+		nodes[i] = decomposeNode{
+			chunk: ShardChunk{
+				ID:     fmt.Sprintf("pkg/f%03d.go::decl:function_declaration::Fn%03d:0", i, i),
+				File:   fmt.Sprintf("pkg/f%03d.go", i),
+				Name:   fmt.Sprintf("Fn%03d", i),
+				Key:    fmt.Sprintf("decl:function_declaration::Fn%03d:0", i),
+				Tokens: 10,
+			},
+		}
+		implIndices[i] = i
+	}
+	edges := make(map[edgePair]*edgeAccum)
+	// Cluster 0: [0..129], Cluster 1: [130..259]
+	for i := 0; i < 129; i++ {
+		edges[edgePair{u: i, v: i + 1}] = &edgeAccum{synWeight: 5.0}
+	}
+	for i := 130; i < 259; i++ {
+		edges[edgePair{u: i, v: i + 1}] = &edgeAccum{synWeight: 5.0}
+	}
+	// Weak cross-cluster bridge.
+	edges[edgePair{u: 64, v: 194}] = &edgeAccum{semWeight: 0.5}
+
+	t.Run("context cancellation during partitioning", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, _, err := partitionImplNodes(ctx, nodes, implIndices, edges, 2, 4000)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+
+	t.Run("bounded boundary KL stays fast and deterministic", func(t *testing.T) {
+		a1, k1, err := partitionImplNodes(context.Background(), nodes, implIndices, edges, 2, 4000)
+		if err != nil {
+			t.Fatalf("partitionImplNodes #1: %v", err)
+		}
+		a2, k2, err := partitionImplNodes(context.Background(), nodes, implIndices, edges, 2, 4000)
+		if err != nil {
+			t.Fatalf("partitionImplNodes #2: %v", err)
+		}
+		if k1 != 2 || k2 != 2 {
+			t.Fatalf("expected 2 shards, got %d and %d", k1, k2)
+		}
+		if !reflect.DeepEqual(a1, a2) {
+			t.Fatalf("partitionImplNodes was not deterministic across repeated runs")
+		}
+		// Verify cluster 0 and cluster 1 stayed cleanly separated.
+		c0Shard := a1[0]
+		c1Shard := a1[130]
+		if c0Shard == c1Shard {
+			t.Fatalf("expected clusters 0 and 1 in distinct shards, both in %d", c0Shard)
+		}
+		for i := 0; i < 130; i++ {
+			if a1[i] != c0Shard {
+				t.Fatalf("node %d in cluster 0 assigned to shard %d, want %d", i, a1[i], c0Shard)
+			}
+		}
+		for i := 130; i < n; i++ {
+			if a1[i] != c1Shard {
+				t.Fatalf("node %d in cluster 1 assigned to shard %d, want %d", i, a1[i], c1Shard)
+			}
+		}
+	})
+}
+
+func TestDecomposeCrossShardEdgesDeterministicTieBreak(t *testing.T) {
+	nodes := []decomposeNode{
+		{chunk: ShardChunk{ID: "a.go::A", File: "a.go", Name: "A", Tokens: 10}},
+		{chunk: ShardChunk{ID: "b.go::B", File: "b.go", Name: "B", Tokens: 10}},
+		{chunk: ShardChunk{ID: "c.go::C", File: "c.go", Name: "C", Tokens: 10}},
+	}
+	implIndices := []int{0, 1, 2}
+	shardOfNode := []int{0, 1, 1}
+	isContract := []bool{false, false, false}
+	// Equal-weight cross-shard edges sharing identical From ("a.go::A") with different To ("b.go::B", "c.go::C").
+	edges := map[edgePair]*edgeAccum{
+		{u: 0, v: 2}: {synWeight: 3.0},
+		{u: 0, v: 1}: {synWeight: 3.0},
+	}
+
+	for run := 0; run < 20; run++ {
+		shards := buildWorkShards(nodes, implIndices, shardOfNode, 2, edges, isContract)
+		got := shards[0].CrossShardEdges
+		if len(got) != 2 {
+			t.Fatalf("expected 2 cross-shard edges, got %d", len(got))
+		}
+		if got[0].From != "a.go::A" || got[0].To != "b.go::B" || got[1].From != "a.go::A" || got[1].To != "c.go::C" {
+			t.Fatalf("run %d: unexpected CrossShardEdges tie-break order: %+v", run, got)
+		}
+	}
 }

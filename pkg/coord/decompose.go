@@ -26,6 +26,8 @@ const (
 	maxCoChangeCommitChunks           = 40
 	exactPairwiseSemanticLimit        = 400
 	approxSemanticTopK                = 16
+	klBoundaryCap                     = 128
+	klMaxSwapsPerPass                 = 64
 )
 
 // CouplingWeights configures the relative channel weights for edges in the
@@ -266,7 +268,10 @@ func (c *Coordinator) Decompose(ctx context.Context, opts DecomposeOptions) (*De
 	}
 
 	if len(implIndices) > 0 {
-		shardAssign, numShards := partitionImplNodes(nodes, implIndices, edges, opts.NumShards, opts.BudgetTokens)
+		shardAssign, numShards, err := partitionImplNodes(ctx, nodes, implIndices, edges, opts.NumShards, opts.BudgetTokens)
+		if err != nil {
+			return nil, fmt.Errorf("decompose: partition shards: %w", err)
+		}
 		for localIdx, globalIdx := range implIndices {
 			shardOfNode[globalIdx] = shardAssign[localIdx]
 		}
@@ -274,10 +279,12 @@ func (c *Coordinator) Decompose(ctx context.Context, opts DecomposeOptions) (*De
 		plan.ShardCount = len(plan.Shards)
 	}
 
-	// Compute graph-level edges and quality metrics.
-	allEdges := make([]CouplingEdge, 0, len(edges))
+	// Compute graph-level edges and quality metrics in deterministic pair order.
+	sortedPairs := sortedEdgePairs(edges)
+	allEdges := make([]CouplingEdge, 0, len(sortedPairs))
 	var totalWeight, cutWeight float64
-	for pair, acc := range edges {
+	for _, pair := range sortedPairs {
+		acc := edges[pair]
 		w := acc.total()
 		if w <= 0 {
 			continue
@@ -399,20 +406,36 @@ func (c *Coordinator) collectNodesFromTreeEntries(ctx context.Context, entries [
 		if err != nil || el == nil {
 			continue
 		}
-		var persistedRefs []object.Hash
+		type persistedMeta struct {
+			chunkHash object.Hash
+			bodyHash  string
+		}
+		var persistedByKey map[string]persistedMeta
 		if entry.EntityListHash != "" {
 			if elo, lErr := c.Repo.Store.ReadEntityList(entry.EntityListHash); lErr == nil && len(elo.EntityRefs) == len(el.Entities) {
-				persistedRefs = elo.EntityRefs
+				persistedByKey = make(map[string]persistedMeta, len(el.Entities))
+				for i := range el.Entities {
+					orig := &el.Entities[i]
+					if orig.Kind == entity.KindDeclaration && !orig.IsSubChunk() && orig.Name != "" {
+						persistedByKey[orig.IdentityKey()] = persistedMeta{
+							chunkHash: elo.EntityRefs[i],
+							bodyHash:  orig.BodyHash,
+						}
+					}
+				}
 			}
 		}
+		// Collapse sub-chunks back into their parent declaration so >120-line
+		// declarations retain their full body, token count, and EndLine span.
+		el = entity.CollapseSubChunks(el, nil)
 		for i := range el.Entities {
 			ent := &el.Entities[i]
 			if ent.Kind != entity.KindDeclaration || ent.IsSubChunk() || ent.Name == "" {
 				continue
 			}
 			var ch object.Hash
-			if persistedRefs != nil {
-				ch = persistedRefs[i]
+			if pm, ok := persistedByKey[ent.IdentityKey()]; ok && pm.bodyHash == ent.BodyHash {
+				ch = pm.chunkHash
 			}
 			if ch == "" {
 				ch = deriveEntityChunkHash(ent)
@@ -460,6 +483,7 @@ func (c *Coordinator) collectNodesFromWorktree(ctx context.Context, pathPrefix s
 		if eErr != nil || el == nil {
 			return nil
 		}
+		el = entity.CollapseSubChunks(el, nil)
 		for i := range el.Entities {
 			ent := &el.Entities[i]
 			if ent.Kind != entity.KindDeclaration || ent.IsSubChunk() || ent.Name == "" {
@@ -1122,8 +1146,10 @@ func (c *Coordinator) changedNodeIndicesBetweenTrees(oldTree, newTree object.Has
 		var oldEL *entity.EntityList
 		if existed {
 			oldEL, _, _ = c.Repo.ReadOrExtractEntityList(oldEntry)
+			oldEL = entity.CollapseSubChunks(oldEL, nil)
 		}
 		newEL, _, _ := c.Repo.ReadOrExtractEntityList(newEntry)
+		newEL = entity.CollapseSubChunks(newEL, nil)
 		changes := diffEntityListsForCoord(rel, oldEL, newEL)
 		for _, ch := range changes {
 			if idx, ok := lookup.byFileAndKey[rel+"\x00"+ch.Key]; ok {
@@ -1260,15 +1286,19 @@ type neighborEdge struct {
 }
 
 func partitionImplNodes(
+	ctx context.Context,
 	nodes []decomposeNode,
 	implIndices []int,
 	edges map[edgePair]*edgeAccum,
 	requestedShards int,
 	budgetTokens int,
-) ([]int, int) {
+) ([]int, int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	m := len(implIndices)
 	if m == 0 {
-		return nil, 0
+		return nil, 0, nil
 	}
 
 	globalToLocal := make(map[int]int, m)
@@ -1307,17 +1337,18 @@ func partitionImplNodes(
 
 	assign := make([]int, m)
 	if numShards == 1 && !allowGrow {
-		return assign, 1
+		return assign, 1, nil
 	}
 	if numShards == 1 && totalTokens <= budgetTokens {
-		return assign, 1
+		return assign, 1, nil
 	}
 
-	// Build local adjacency list for implementation subgraph.
+	// Build local adjacency list for implementation subgraph in deterministic pair order.
 	adj := make([][]neighborEdge, m)
 	deg := make([]float64, m)
 	var twoM float64
-	for pair, acc := range edges {
+	for _, pair := range sortedEdgePairs(edges) {
+		acc := edges[pair]
 		w := acc.total()
 		if w <= 0 {
 			continue
@@ -1353,25 +1384,31 @@ func partitionImplNodes(
 	}
 
 	// Step 1: Greedy modularity agglomerative communities within effectiveCap.
-	communities := greedyModularityCommunities(m, tok, adj, deg, twoM, numShards, effectiveCap)
+	communities, err := greedyModularityCommunities(ctx, m, tok, adj, deg, twoM, numShards, effectiveCap)
+	if err != nil {
+		return nil, 0, err
+	}
 
 	// Step 2: Pack communities into initial shards (growing shard count in auto mode when needed to honor BudgetTokens).
 	assign, numShards = packCommunitiesToShards(communities, m, tok, adj, numShards, budgetTokens, effectiveCap, allowGrow)
 
-	// Step 3: Fiduccia-Mattheyses local-move + pairwise-swap refinement.
+	// Step 3: Fiduccia-Mattheyses local-move + bounded boundary pairwise-swap refinement.
 	if numShards > 1 {
 		if allowGrow {
 			effectiveCap = budgetTokens
 		}
-		refinePartitionFM(assign, m, tok, adj, numShards, budgetTokens, effectiveCap)
+		if err := refinePartitionFM(ctx, assign, m, tok, adj, numShards, budgetTokens, effectiveCap); err != nil {
+			return nil, 0, err
+		}
 	}
 
 	// Compact any empty shards (defensive) while preserving deterministic ordering.
 	assign, numShards = compactShards(assign, m)
-	return assign, numShards
+	return assign, numShards, nil
 }
 
 func greedyModularityCommunities(
+	ctx context.Context,
 	m int,
 	tok []int,
 	adj [][]neighborEdge,
@@ -1379,7 +1416,7 @@ func greedyModularityCommunities(
 	twoM float64,
 	targetShards int,
 	commCap int,
-) [][]int {
+) ([][]int, error) {
 	members := make([][]int, m)
 	commTok := make([]int, m)
 	commVol := make([]float64, m)
@@ -1402,6 +1439,9 @@ func greedyModularityCommunities(
 		halfTwoM := twoM / 2.0
 		twoMSq := twoM * twoM
 		for aliveCount > targetShards {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			bestA, bestB := -1, -1
 			bestDQ := 0.0
 
@@ -1456,7 +1496,7 @@ func greedyModularityCommunities(
 			out = append(out, members[i])
 		}
 	}
-	return out
+	return out, nil
 }
 
 func packCommunitiesToShards(
@@ -1610,6 +1650,7 @@ func packCommunitiesToShards(
 }
 
 func refinePartitionFM(
+	ctx context.Context,
 	assign []int,
 	m int,
 	tok []int,
@@ -1617,7 +1658,7 @@ func refinePartitionFM(
 	numShards int,
 	budgetTokens int,
 	effectiveCap int,
-) {
+) error {
 	const maxPasses = 20
 	const eps = 1e-9
 
@@ -1657,6 +1698,9 @@ func refinePartitionFM(
 	}
 
 	for pass := 0; pass < maxPasses; pass++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		improved := false
 
 		// FM single-node pass with move rollback to best prefix state.
@@ -1668,6 +1712,9 @@ func refinePartitionFM(
 		curCut := startCut
 
 		for step := 0; step < m; step++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			bestU, bestT := -1, -1
 			bestGain := -math.MaxFloat64
 
@@ -1733,13 +1780,23 @@ func refinePartitionFM(
 			improved = true
 		}
 
-		// Kernighan-Lin pairwise swap pass (escapes balanced-capacity local minima).
-		for {
+		// Kernighan-Lin pairwise swap pass restricted to boundary nodes (nodes with
+		// cross-shard edges) and capped on large graphs so runtime stays strictly bounded.
+		for swaps := 0; swaps < klMaxSwapsPerPass; swaps++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			boundary := selectBoundaryNodes(m, assign, adj, klBoundaryCap)
+			if len(boundary) < 2 {
+				break
+			}
 			bestU, bestV := -1, -1
 			bestSwapGain := eps
-			for u := 0; u < m; u++ {
+			for bi := 0; bi < len(boundary); bi++ {
+				u := boundary[bi]
 				su := assign[u]
-				for v := u + 1; v < m; v++ {
+				for bj := bi + 1; bj < len(boundary); bj++ {
+					v := boundary[bj]
 					sv := assign[v]
 					if su == sv {
 						continue
@@ -1795,6 +1852,44 @@ func refinePartitionFM(
 			break
 		}
 	}
+	return nil
+}
+
+// selectBoundaryNodes returns sorted local node indices that have at least one
+// cross-shard neighbor, capped to the top maxNodes by external cut weight.
+func selectBoundaryNodes(m int, assign []int, adj [][]neighborEdge, maxNodes int) []int {
+	type bnode struct {
+		id   int
+		extW float64
+	}
+	var cands []bnode
+	for u := 0; u < m; u++ {
+		su := assign[u]
+		var extW float64
+		for _, ne := range adj[u] {
+			if assign[ne.to] != su {
+				extW += ne.w
+			}
+		}
+		if extW > 0 {
+			cands = append(cands, bnode{id: u, extW: extW})
+		}
+	}
+	if maxNodes > 0 && len(cands) > maxNodes {
+		sort.Slice(cands, func(i, j int) bool {
+			if cands[i].extW != cands[j].extW {
+				return cands[i].extW > cands[j].extW
+			}
+			return cands[i].id < cands[j].id
+		})
+		cands = cands[:maxNodes]
+	}
+	out := make([]int, len(cands))
+	for i, c := range cands {
+		out[i] = c.id
+	}
+	sort.Ints(out)
+	return out
 }
 
 func compactShards(assign []int, m int) ([]int, int) {
@@ -1840,7 +1935,8 @@ func buildWorkShards(
 		fileSets[s][ch.File] = struct{}{}
 	}
 
-	for pair, acc := range edges {
+	for _, pair := range sortedEdgePairs(edges) {
+		acc := edges[pair]
 		w := acc.total()
 		if w <= 0 {
 			continue
@@ -1887,7 +1983,10 @@ func buildWorkShards(
 			if shards[s].CrossShardEdges[i].Weight != shards[s].CrossShardEdges[j].Weight {
 				return shards[s].CrossShardEdges[i].Weight > shards[s].CrossShardEdges[j].Weight
 			}
-			return shards[s].CrossShardEdges[i].From < shards[s].CrossShardEdges[j].From
+			if shards[s].CrossShardEdges[i].From != shards[s].CrossShardEdges[j].From {
+				return shards[s].CrossShardEdges[i].From < shards[s].CrossShardEdges[j].From
+			}
+			return shards[s].CrossShardEdges[i].To < shards[s].CrossShardEdges[j].To
 		})
 		shards[s].InternalWeight = roundWeight(shards[s].InternalWeight)
 		shards[s].CrossShardWeight = roundWeight(shards[s].CrossShardWeight)
@@ -1922,6 +2021,20 @@ func getOrCreateEdge(edges map[edgePair]*edgeAccum, u, v int) *edgeAccum {
 		edges[p] = acc
 	}
 	return acc
+}
+
+func sortedEdgePairs(edges map[edgePair]*edgeAccum) []edgePair {
+	pairs := make([]edgePair, 0, len(edges))
+	for p := range edges {
+		pairs = append(pairs, p)
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].u != pairs[j].u {
+			return pairs[i].u < pairs[j].u
+		}
+		return pairs[i].v < pairs[j].v
+	})
+	return pairs
 }
 
 func roundWeight(w float64) float64 {
