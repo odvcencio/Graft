@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -241,6 +242,7 @@ func (s *mcpServer) handleRequest(request mcpRPCRequest) (any, *mcpRPCError) {
 		tools = append(tools, mcpSliceToolDefs()...)
 		if s.withCodeintel {
 			tools = append(tools, mcpCodeintelToolDefs()...)
+			tools = append(tools, mcpSemanticToolDefs()...)
 			tools = append(tools, mcpGrepToolDefs()...)
 		}
 		sort.Slice(tools, func(i, j int) bool {
@@ -636,6 +638,16 @@ func mcpDispatchAll(withCodeintel bool, name string, args map[string]any) (any, 
 		return mcpDispatchSpawnTool(name, args)
 	case strings.HasPrefix(name, "graft_slice_"):
 		return mcpDispatchSliceTool(name, args)
+	case strings.HasPrefix(name, "graft_ci_semantic_"):
+		if !withCodeintel {
+			return nil, fmt.Errorf("unknown tool %q (code intelligence tools require --with-codeintel)", name)
+		}
+		r, err := openRepo(".")
+		if err != nil {
+			return nil, err
+		}
+		res, _, err := mcpDispatchSemanticTool(context.Background(), r, name, args)
+		return res, err
 	case strings.HasPrefix(name, "graft_ci_"):
 		if !withCodeintel {
 			return nil, fmt.Errorf("unknown tool %q (code intelligence tools require --with-codeintel)", name)
