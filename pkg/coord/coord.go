@@ -171,20 +171,65 @@ func (c *Coordinator) collectCoordPushRoots(coordRefs map[string]object.Hash, re
 	return roots
 }
 
-// buildCoordPushTargetRefs returns the map of remote ref updates for coordRefs,
-// preserving backward compatibility for readers expecting coord/feed/head when
-// only sharded coord/feeds/<agent> refs exist.
-func (c *Coordinator) buildCoordPushTargetRefs(coordRefs map[string]object.Hash) map[string]object.Hash {
-	targetRefs := make(map[string]object.Hash, len(coordRefs)+1)
-	for k, v := range coordRefs {
-		targetRefs[k] = v
+// isFeedChainRelRef reports whether relRef (without "refs/" prefix) is a
+// hash-linked feed chain (sharded coord/feeds/<agent> or legacy
+// coord/feed/head), excluding immutable epoch checkpoints.
+func isFeedChainRelRef(relRef string) bool {
+	if relRef == feedHeadRelRef {
+		return true
 	}
-	if _, hasLegacyHead := targetRefs[feedHeadRelRef]; !hasLegacyHead {
-		if newestTip := c.newestShardedFeedTip(coordRefs); newestTip != "" {
-			targetRefs[feedHeadRelRef] = newestTip
+	return strings.HasPrefix(relRef, feedShardsRelPrefix) && !strings.HasPrefix(relRef, feedEpochRelPrefix)
+}
+
+// isFeedFastForward reports whether localTip is a fast-forward descendant of
+// remoteTip (remoteTip is empty, equal to localTip, or reachable by walking
+// FeedEntry.Parent links from localTip in the local object store). Returns
+// false when remoteTip is ahead, diverged, or absent locally so a stale peer
+// copy can never rewind a remote feed tip.
+func (c *Coordinator) isFeedFastForward(localTip, remoteTip object.Hash) bool {
+	if remoteTip == "" || remoteTip == localTip {
+		return true
+	}
+	if localTip == "" {
+		return false
+	}
+	seen := make(map[object.Hash]bool)
+	cur := localTip
+	for cur != "" && !seen[cur] {
+		if cur == remoteTip {
+			return true
 		}
+		seen[cur] = true
+		entry, ok := c.readFeedEntry(cur)
+		if !ok {
+			return false
+		}
+		cur = object.Hash(entry.Parent)
 	}
-	return targetRefs
+	return false
+}
+
+// shouldPushCoordRef reports whether local refName -> newHash may safely update
+// remoteRefs[refName]. Feed shards enforce ownership (when c.AgentID is set,
+// only push self's shard) and strict fast-forward chain ancestry; epoch
+// checkpoints are immutable once published on the remote.
+func (c *Coordinator) shouldPushCoordRef(refName string, newHash object.Hash, remoteTip object.Hash) bool {
+	if newHash == "" || remoteTip == newHash {
+		return false
+	}
+	if strings.HasPrefix(refName, feedEpochRelPrefix) {
+		return remoteTip == ""
+	}
+	if isFeedChainRelRef(refName) {
+		if refName != feedHeadRelRef && c.AgentID != "" {
+			selfShard := feedShardsRelPrefix + sanitizeFeedAgentID(c.AgentID)
+			if refName != selfShard {
+				return false
+			}
+		}
+		return c.isFeedFastForward(newHash, remoteTip)
+	}
+	return true
 }
 
 func (c *Coordinator) newestShardedFeedTip(coordRefs map[string]object.Hash) object.Hash {
@@ -230,8 +275,9 @@ func (c *Coordinator) PushCoordRefs() error {
 	return lastErr
 }
 
-// pushCoordRefsToRemote fetches remote refs once, pushes only the delta coord
-// objects not already present on the remote (incremental feed walks via
+// pushCoordRefsToRemote fetches remote refs once, filters out stale/non-fast-forward
+// feed refs so peers' newer remote tips are never rewound, pushes only the delta
+// coord objects not already present on the remote (incremental feed walks via
 // collectCoordPushRoots), and applies all changed coord ref updates in a single
 // batch UpdateRefs RPC with partial-conflict retry.
 func (c *Coordinator) pushCoordRefsToRemote(coordRefs map[string]object.Hash, remoteURL string) error {
@@ -246,7 +292,27 @@ func (c *Coordinator) pushCoordRefsToRemote(coordRefs map[string]object.Hash, re
 		return err
 	}
 
-	targetRefs := c.buildCoordPushTargetRefs(coordRefs)
+	pending := make(map[string]object.Hash, len(coordRefs)+1)
+	for refName, newHash := range coordRefs {
+		if c.shouldPushCoordRef(refName, newHash, remoteRefs[refName]) {
+			pending[refName] = newHash
+		}
+	}
+
+	// Backward-compatibility seed: when a remote has never had coord/feed/head
+	// set (and no local legacy coord/feed/head exists), seed it once alongside
+	// the initial sharded push. Once set on the remote, sharded agents never
+	// contend on coord/feed/head again.
+	compatSeedHead := false
+	if _, hasLocalLegacy := coordRefs[feedHeadRelRef]; !hasLocalLegacy && remoteRefs[feedHeadRelRef] == "" {
+		if newestTip := c.newestShardedFeedTip(pending); newestTip != "" {
+			pending[feedHeadRelRef] = newestTip
+			compatSeedHead = true
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
 
 	remoteHave := make(map[object.Hash]struct{}, len(remoteRefs))
 	for _, h := range remoteRefs {
@@ -255,7 +321,7 @@ func (c *Coordinator) pushCoordRefsToRemote(coordRefs map[string]object.Hash, re
 		}
 	}
 
-	roots := c.collectCoordPushRoots(targetRefs, remoteHave)
+	roots := c.collectCoordPushRoots(pending, remoteHave)
 	if len(roots) > 0 {
 		objs := make([]remote.ObjectRecord, 0, len(roots))
 		for _, h := range roots {
@@ -270,26 +336,37 @@ func (c *Coordinator) pushCoordRefsToRemote(coordRefs map[string]object.Hash, re
 		}
 	}
 
-	pending := make(map[string]object.Hash, len(targetRefs))
-	for refName, newHash := range targetRefs {
-		if remoteRefs[refName] != newHash {
-			pending[refName] = newHash
-		}
-	}
-	if len(pending) == 0 {
-		return nil
-	}
-
-	return batchCASUpdateRemoteRefs(ctx, client, remoteRefs, pending)
+	return c.batchCASUpdateRemoteRefs(ctx, client, remoteRefs, pending, compatSeedHead)
 }
 
 // batchCASUpdateRemoteRefs sends all pending coord ref updates in a single
-// UpdateRefs RPC. On ref_conflict it re-fetches remoteRefs and retries only
-// the remaining conflicted/unapplied refs up to maxCASRetries.
-func batchCASUpdateRemoteRefs(ctx context.Context, client *remote.Client, remoteRefs map[string]object.Hash, pending map[string]object.Hash) error {
+// UpdateRefs RPC. On ref_conflict it re-fetches remoteRefs, drops any refs that
+// already landed, drops compat coord/feed/head if another agent already seeded
+// it, drops any feed ref whose remote tip advanced past local (never rewinding),
+// and retries only the remaining refs up to maxCASRetries.
+func (c *Coordinator) batchCASUpdateRemoteRefs(ctx context.Context, client *remote.Client, remoteRefs map[string]object.Hash, pending map[string]object.Hash, compatSeedHead bool) error {
 	var lastErr error
 	zeroProgressRetries := 0
 	prevPendingCount := len(pending)
+
+	sortPending := func() []string {
+		names := make([]string, 0, len(pending))
+		for name := range pending {
+			if compatSeedHead && name == feedHeadRelRef {
+				continue
+			}
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		// Place the one-time compat coord/feed/head seed last so sharded refs
+		// land first even if two agents race on an empty remote.
+		if compatSeedHead {
+			if _, ok := pending[feedHeadRelRef]; ok {
+				names = append(names, feedHeadRelRef)
+			}
+		}
+		return names
+	}
 
 	for attempt := 0; attempt < maxCASRetries && len(pending) > 0; attempt++ {
 		if attempt > 0 {
@@ -298,8 +375,12 @@ func batchCASUpdateRemoteRefs(ctx context.Context, client *remote.Client, remote
 			if err != nil {
 				return err
 			}
+			if compatSeedHead && remoteRefs[feedHeadRelRef] != "" {
+				delete(pending, feedHeadRelRef)
+				compatSeedHead = false
+			}
 			for refName, newHash := range pending {
-				if remoteRefs[refName] == newHash {
+				if !c.shouldPushCoordRef(refName, newHash, remoteRefs[refName]) {
 					delete(pending, refName)
 				}
 			}
@@ -317,14 +398,11 @@ func batchCASUpdateRemoteRefs(ctx context.Context, client *remote.Client, remote
 			// update remaining refs individually so healthy refs land and only
 			// persistently conflicted refs retry.
 			if zeroProgressRetries >= 2 && len(pending) > 1 {
-				names := make([]string, 0, len(pending))
-				for name := range pending {
-					names = append(names, name)
-				}
-				sort.Strings(names)
+				names := sortPending()
 				var firstErr error
 				for _, name := range names {
-					if err := casUpdateRemoteRef(ctx, client, name, pending[name]); err != nil && firstErr == nil {
+					isCompat := compatSeedHead && name == feedHeadRelRef
+					if err := c.casUpdateRemoteRefChecked(ctx, client, name, pending[name], isCompat); err != nil && firstErr == nil {
 						firstErr = err
 					}
 				}
@@ -332,12 +410,7 @@ func batchCASUpdateRemoteRefs(ctx context.Context, client *remote.Client, remote
 			}
 		}
 
-		names := make([]string, 0, len(pending))
-		for name := range pending {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-
+		names := sortPending()
 		updates := make([]remote.RefUpdate, 0, len(names))
 		for _, name := range names {
 			old := remoteRefs[name]
@@ -363,6 +436,37 @@ func batchCASUpdateRemoteRefs(ctx context.Context, client *remote.Client, remote
 		return fmt.Errorf("batch update %d coord refs: exceeded %d CAS retries: %w", len(pending), maxCASRetries, lastErr)
 	}
 	return nil
+}
+
+// casUpdateRemoteRefChecked updates a single ref with compare-and-swap while
+// enforcing fast-forward ancestry on feed refs and dropping compat
+// coord/feed/head seeds once any agent has populated it.
+func (c *Coordinator) casUpdateRemoteRefChecked(ctx context.Context, client *remote.Client, refName string, newHash object.Hash, isCompatSeed bool) error {
+	var lastErr error
+	for attempt := 0; attempt < maxCASRetries; attempt++ {
+		remoteRefs, err := client.ListRefs(ctx)
+		if err != nil {
+			return err
+		}
+		old := remoteRefs[refName] // "" if absent
+		if isCompatSeed && old != "" {
+			return nil
+		}
+		if !c.shouldPushCoordRef(refName, newHash, old) {
+			return nil // already current, or remote moved ahead (never rewind)
+		}
+		nh := newHash
+		if _, err := client.UpdateRefs(ctx, []remote.RefUpdate{{Name: refName, Old: &old, New: &nh}}); err != nil {
+			var re *remote.RemoteError
+			if errors.As(err, &re) && re.Code == "ref_conflict" {
+				lastErr = err
+				continue // remote moved; re-read and re-check ancestry
+			}
+			return err
+		}
+		return nil
+	}
+	return fmt.Errorf("ref %q: exceeded %d CAS retries: %w", refName, maxCASRetries, lastErr)
 }
 
 // casUpdateRemoteRef sets refName to newHash on the remote via compare-and-swap

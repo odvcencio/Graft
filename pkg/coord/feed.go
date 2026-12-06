@@ -90,13 +90,25 @@ const (
 	maxFeedRetries      = 20
 )
 
-// sanitizeFeedAgentID normalizes an agent ID into a safe single ref path segment
-// that cannot collide with the _epoch namespace or traverse directories.
+// sanitizeFeedAgentID normalizes an agent ID into a safe single ref/filename
+// segment containing only [A-Za-z0-9_-] so it cannot escape directories,
+// collide with the _epoch namespace, or end in ".lock".
 func sanitizeFeedAgentID(agentID string) string {
-	id := strings.TrimSpace(agentID)
-	id = strings.ReplaceAll(id, "/", "_")
-	id = strings.ReplaceAll(id, "\\", "_")
-	id = strings.ReplaceAll(id, "..", "_")
+	raw := strings.TrimSpace(agentID)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+			b.WriteByte(ch)
+		} else {
+			fmt.Fprintf(&b, "_x%02x_", ch)
+		}
+	}
+	id := b.String()
 	if id == "_epoch" {
 		id = "_agent_epoch"
 	}
@@ -371,7 +383,11 @@ func (c *Coordinator) writeOverflow(event FeedEvent) error {
 		return err
 	}
 	data, _ := json.Marshal(event)
-	name := fmt.Sprintf("%d-%s.json", time.Now().UnixNano(), event.AgentID)
+	safeID := sanitizeFeedAgentID(event.AgentID)
+	if safeID == "" {
+		safeID = "anonymous"
+	}
+	name := fmt.Sprintf("%d-%s.json", time.Now().UnixNano(), safeID)
 	return os.WriteFile(filepath.Join(dir, name), data, 0o644)
 }
 
@@ -462,6 +478,27 @@ func (c *Coordinator) walkFeedBounded(sinceHash string, stopHashes map[object.Ha
 		return nil, nil
 	}
 
+	// Build causal per-chain stop bounds: stop ONLY the matched chain on
+	// sinceHash (and peer chains at tips already causally observed in
+	// sinceEntry.ObservedTips), never breaking the entire k-way heap so
+	// concurrent unobserved peer events with slightly earlier timestamps
+	// are never dropped.
+	stopAt := make(map[object.Hash]struct{}, len(stopHashes)+1)
+	for h := range stopHashes {
+		stopAt[h] = struct{}{}
+	}
+	if sinceHash != "" {
+		sh := object.Hash(sinceHash)
+		stopAt[sh] = struct{}{}
+		if sinceEntry, ok := c.readFeedEntry(sh); ok {
+			for _, tip := range sinceEntry.ObservedTips {
+				if tip != "" {
+					stopAt[object.Hash(tip)] = struct{}{}
+				}
+			}
+		}
+	}
+
 	seen := make(map[object.Hash]bool, len(tipHashes)*2)
 	seenEventIDs := make(map[string]bool)
 	h := &feedMaxHeap{}
@@ -471,7 +508,7 @@ func (c *Coordinator) walkFeedBounded(sinceHash string, stopHashes map[object.Ha
 		if hash == "" || seen[hash] {
 			return
 		}
-		if _, stopped := stopHashes[hash]; stopped {
+		if _, stopped := stopAt[hash]; stopped {
 			return
 		}
 		seen[hash] = true
@@ -490,7 +527,8 @@ func (c *Coordinator) walkFeedBounded(sinceHash string, stopHashes map[object.Ha
 	for h.Len() > 0 && len(events) < limit {
 		item := heap.Pop(h).(feedHeapItem)
 		if sinceHash != "" && string(item.hash) == sinceHash {
-			break
+			// Stop walking only this chain; do not break the entire k-way heap.
+			continue
 		}
 		if item.entry.Parent != "" {
 			enqueue(object.Hash(item.entry.Parent))
@@ -511,19 +549,34 @@ func (c *Coordinator) walkFeedBounded(sinceHash string, stopHashes map[object.Ha
 
 // --- Task 20: Feed cursor management ---
 
+func (c *Coordinator) cursorFilePath(agentID string) (string, error) {
+	safeID := sanitizeFeedAgentID(agentID)
+	if safeID == "" {
+		return "", fmt.Errorf("invalid empty agent ID for cursor")
+	}
+	return filepath.Join(c.Repo.GraftDir, "coord", "cursor", safeID), nil
+}
+
 // SaveCursor persists an agent's feed read position.
 // Stored at .graft/coord/cursor/{agent-id} (local-only, not synced via refs).
 func (c *Coordinator) SaveCursor(agentID, feedHash string) error {
-	dir := filepath.Join(c.Repo.GraftDir, "coord", "cursor")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	path, err := c.cursorFilePath(agentID)
+	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, agentID), []byte(feedHash), 0o644)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(feedHash), 0o644)
 }
 
 // LoadCursor reads an agent's last-read feed position.
 func (c *Coordinator) LoadCursor(agentID string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(c.Repo.GraftDir, "coord", "cursor", agentID))
+	path, err := c.cursorFilePath(agentID)
+	if err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", nil // no cursor = read from beginning
@@ -547,7 +600,9 @@ func (c *Coordinator) WalkFeedSinceCursor(agentID string, limit int) ([]FeedEven
 // PruneFeed keeps the newest `keep` entries on each feed chain (all sharded
 // refs/coord/feeds/<agent-id> chains plus legacy refs/coord/feed/head) and
 // truncates the rest. The oldest retained entry is rewritten with an empty
-// parent to break the chain. Returns the total number of entries pruned.
+// parent to break the chain, and any epoch checkpoints or local cursors
+// referencing re-hashed kept entries are refreshed so WalkFeedSinceEpoch and
+// live cursors remain valid. Returns the total number of entries pruned.
 func (c *Coordinator) PruneFeed(keep int) (int, error) {
 	if keep <= 0 {
 		return 0, nil
@@ -568,25 +623,37 @@ func (c *Coordinator) PruneFeed(keep int) (int, error) {
 	}
 
 	totalPruned := 0
+	remapped := make(map[object.Hash]object.Hash)
 	for _, refName := range refs {
-		pruned, err := c.pruneFeedChain(refName, keep)
+		pruned, chainRemap, err := c.pruneFeedChain(refName, keep)
 		if err != nil {
 			return totalPruned, err
 		}
 		totalPruned += pruned
+		for oldH, newH := range chainRemap {
+			remapped[oldH] = newH
+		}
+	}
+
+	if len(remapped) > 0 {
+		if err := c.refreshEpochCheckpointsAfterPrune(remapped); err != nil {
+			return totalPruned, err
+		}
+		c.refreshCursorsAfterPrune(remapped)
 	}
 	return totalPruned, nil
 }
 
-func (c *Coordinator) pruneFeedChain(refName string, keep int) (int, error) {
+func (c *Coordinator) pruneFeedChain(refName string, keep int) (int, map[object.Hash]object.Hash, error) {
 	headHash, err := c.Repo.ResolveRef(refName)
 	if err != nil {
-		return 0, nil // empty feed
+		return 0, nil, nil // empty feed
 	}
 
-	// Walk the full chain to collect all entries
+	// Walk the full chain to collect all entries with their original hashes.
 	type rawEntry struct {
-		entry FeedEntry
+		oldHash object.Hash
+		entry   FeedEntry
 	}
 	var all []rawEntry
 	seen := make(map[object.Hash]bool)
@@ -601,39 +668,126 @@ func (c *Coordinator) pruneFeedChain(refName string, keep int) (int, error) {
 		if err := json.Unmarshal(blob.Data, &e); err != nil {
 			break
 		}
-		all = append(all, rawEntry{entry: e})
+		all = append(all, rawEntry{oldHash: cur, entry: e})
 		cur = object.Hash(e.Parent)
 	}
 
 	if len(all) <= keep {
-		return 0, nil // nothing to prune
+		return 0, nil, nil // nothing to prune
 	}
 
 	pruned := len(all) - keep
 	kept := all[:keep] // newest entries (head-first order)
 
-	// Rebuild the chain from tail to head with corrected parent pointers
+	// Rebuild the chain from tail to head with corrected parent pointers.
+	remap := make(map[object.Hash]object.Hash, len(kept))
 	var prevHash string
 	for i := len(kept) - 1; i >= 0; i-- {
 		kept[i].entry.Parent = prevHash
 		data, err := json.Marshal(kept[i].entry)
 		if err != nil {
-			return 0, fmt.Errorf("marshal pruned entry: %w", err)
+			return 0, nil, fmt.Errorf("marshal pruned entry: %w", err)
 		}
 		h, err := c.Repo.Store.WriteBlob(&object.Blob{Data: data})
 		if err != nil {
-			return 0, fmt.Errorf("write pruned blob: %w", err)
+			return 0, nil, fmt.Errorf("write pruned blob: %w", err)
 		}
+		remap[kept[i].oldHash] = h
 		prevHash = string(h)
 	}
 
-	// Update head ref to new chain head via CAS
+	// Update head ref to new chain head via CAS.
 	newHead := object.Hash(prevHash)
 	if err := c.Repo.UpdateRefCAS(refName, newHead, headHash); err != nil {
-		return 0, fmt.Errorf("update head %s after prune: %w", refName, err)
+		return 0, nil, fmt.Errorf("update head %s after prune: %w", refName, err)
 	}
 
-	return pruned, nil
+	return pruned, remap, nil
+}
+
+// refreshEpochCheckpointsAfterPrune updates epoch checkpoint tips that point to
+// re-hashed kept feed entries so WalkFeedSinceEpoch continues stopping at the
+// exact checkpoint boundary after PruneFeed.
+func (c *Coordinator) refreshEpochCheckpointsAfterPrune(remapped map[object.Hash]object.Hash) error {
+	_, epochs := c.listFeedRefs()
+	if len(epochs) == 0 {
+		return nil
+	}
+	nums := make([]int, 0, len(epochs))
+	for n := range epochs {
+		nums = append(nums, n)
+	}
+	sort.Ints(nums)
+
+	epochRemap := make(map[object.Hash]object.Hash)
+	for _, n := range nums {
+		oldEpochHash := epochs[n]
+		var cp FeedEpochCheckpoint
+		if err := c.readJSONBlob(oldEpochHash, &cp); err != nil {
+			continue
+		}
+		changed := false
+		for agentID, tip := range cp.Tips {
+			if newTip, ok := remapped[object.Hash(tip)]; ok && string(newTip) != tip {
+				cp.Tips[agentID] = string(newTip)
+				changed = true
+			}
+		}
+		if cp.LegacyHead != "" {
+			if newTip, ok := remapped[object.Hash(cp.LegacyHead)]; ok && string(newTip) != cp.LegacyHead {
+				cp.LegacyHead = string(newTip)
+				changed = true
+			}
+		}
+		if cp.PrevEpoch != "" {
+			if newPrev, ok := epochRemap[object.Hash(cp.PrevEpoch)]; ok && string(newPrev) != cp.PrevEpoch {
+				cp.PrevEpoch = string(newPrev)
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		data, err := json.Marshal(cp)
+		if err != nil {
+			return fmt.Errorf("marshal refreshed epoch %d: %w", n, err)
+		}
+		newEpochHash, err := c.Repo.Store.WriteBlob(&object.Blob{Data: data})
+		if err != nil {
+			return fmt.Errorf("write refreshed epoch %d: %w", n, err)
+		}
+		refName := fmt.Sprintf("%s%d", feedEpochPrefix, n)
+		if err := c.Repo.UpdateRefCAS(refName, newEpochHash, oldEpochHash); err != nil {
+			return fmt.Errorf("update refreshed epoch %d: %w", n, err)
+		}
+		epochRemap[oldEpochHash] = newEpochHash
+	}
+	return nil
+}
+
+// refreshCursorsAfterPrune updates saved local cursors that point to kept
+// entries whose blob hashes changed during PruneFeed (leaving pruned/stale
+// cursors untouched so WalkFeedSinceCursor gracefully resets them).
+func (c *Coordinator) refreshCursorsAfterPrune(remapped map[object.Hash]object.Hash) {
+	dir := filepath.Join(c.Repo.GraftDir, "coord", "cursor")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		oldHash := object.Hash(strings.TrimSpace(string(data)))
+		if newHash, ok := remapped[oldHash]; ok && newHash != oldHash {
+			_ = os.WriteFile(path, []byte(newHash), 0o644)
+		}
+	}
 }
 
 // --- Task 22: Feed overflow merge ---

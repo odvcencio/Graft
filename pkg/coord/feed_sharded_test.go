@@ -248,19 +248,39 @@ func TestShardedFeed_16ConcurrentAgentsZeroCASContention(t *testing.T) {
 		prevHash = walk1[i].FeedHash
 	}
 
-	// WalkFeed with sinceHash at index 25 must return exactly the 25 newer events.
+	// WalkFeed with sinceHash at index 25 must exclude walk1[sinceIdx] and its
+	// ancestors on that shard, include all newer events (walk1[:sinceIdx]), and
+	// preserve any concurrent unobserved peer events rather than breaking the heap.
 	sinceIdx := 25
-	sinceEvents, err := c.WalkFeed(walk1[sinceIdx].FeedHash, 200)
+	sinceHash := walk1[sinceIdx].FeedHash
+	sinceEvents, err := c.WalkFeed(sinceHash, 200)
 	if err != nil {
 		t.Fatalf("WalkFeed since: %v", err)
 	}
-	if len(sinceEvents) != sinceIdx {
-		t.Fatalf("WalkFeed(since=%s) returned %d events, want %d", walk1[sinceIdx].FeedHash, len(sinceEvents), sinceIdx)
+	sinceSet := make(map[string]bool, len(sinceEvents))
+	for _, ev := range sinceEvents {
+		sinceSet[ev.FeedHash] = true
 	}
+	if sinceSet[sinceHash] {
+		t.Fatalf("WalkFeed(since=%s) must not include sinceHash itself", sinceHash)
+	}
+	// Every event strictly newer than sinceIdx in the merged stream must be returned.
 	for i := 0; i < sinceIdx; i++ {
-		if sinceEvents[i].FeedHash != walk1[i].FeedHash {
-			t.Fatalf("WalkFeed(since) mismatch at %d: got %s, want %s", i, sinceEvents[i].FeedHash, walk1[i].FeedHash)
+		if !sinceSet[walk1[i].FeedHash] {
+			t.Fatalf("WalkFeed(since) missing newer event at index %d (%s)", i, walk1[i].FeedHash)
 		}
+	}
+	// No ancestor of sinceHash on its own shard may be returned.
+	cur := object.Hash(sinceHash)
+	for cur != "" {
+		if sinceSet[string(cur)] {
+			t.Fatalf("WalkFeed(since) returned ancestor %s on matched shard", cur)
+		}
+		entry, ok := c.readFeedEntry(cur)
+		if !ok {
+			break
+		}
+		cur = object.Hash(entry.Parent)
 	}
 }
 
@@ -697,5 +717,360 @@ func TestBatchCASUpdateRemoteRefs_PartialConflictRetriesOnlyConflicted(t *testin
 		if spy2.fake.refHash(refName) == "" {
 			t.Errorf("healthy ref %s failed to land despite persistent conflict on agent-02", refName)
 		}
+	}
+}
+
+func TestPushCoordRefs_NeverRewindsNewerRemotePeerShard(t *testing.T) {
+	spy, ts := newOrchardSpy(t)
+	defer ts.Close()
+
+	// Peer B pushes b1 -> b2 -> b3 to remote.
+	peerB := newTestCoordinator(t)
+	if err := peerB.Repo.SetRemote("origin", spy.baseURL(ts)); err != nil {
+		t.Fatal(err)
+	}
+	if err := peerB.AppendFeed(FeedEvent{Event: "b1", AgentID: "peer-b"}); err != nil {
+		t.Fatal(err)
+	}
+	b1Hash, err := peerB.Repo.ResolveRef(feedShardRef("peer-b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1Blob, err := peerB.Repo.Store.ReadBlob(b1Hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := peerB.AppendFeed(FeedEvent{Event: "b2", AgentID: "peer-b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := peerB.AppendFeed(FeedEvent{Event: "b3", AgentID: "peer-b"}); err != nil {
+		t.Fatal(err)
+	}
+	b3Hash, err := peerB.Repo.ResolveRef(feedShardRef("peer-b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := peerB.PushCoordRefs(); err != nil {
+		t.Fatalf("peerB PushCoordRefs: %v", err)
+	}
+	if spy.fake.refHash("coord/feeds/peer-b") != b3Hash {
+		t.Fatalf("remote peer-b = %s, want %s", spy.fake.refHash("coord/feeds/peer-b"), b3Hash)
+	}
+
+	// Peer A has a stale local copy of peer-b at b1 (without b2/b3 in its store)
+	// plus its own new event a1 on peer-a.
+	peerA := newTestCoordinator(t)
+	if err := peerA.Repo.SetRemote("origin", spy.baseURL(ts)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peerA.Repo.Store.WriteBlob(&object.Blob{Data: b1Blob.Data}); err != nil {
+		t.Fatal(err)
+	}
+	if err := peerA.Repo.UpdateRef(feedShardRef("peer-b"), b1Hash); err != nil {
+		t.Fatal(err)
+	}
+	if err := peerA.AppendFeed(FeedEvent{Event: "a1", AgentID: "peer-a"}); err != nil {
+		t.Fatal(err)
+	}
+	a1Hash, _ := peerA.Repo.ResolveRef(feedShardRef("peer-a"))
+
+	// Even with c.AgentID == "" (unscoped push), fast-forward ancestry check
+	// must refuse to rewind coord/feeds/peer-b from b3 back to b1!
+	spy.resetCounts()
+	if err := peerA.PushCoordRefs(); err != nil {
+		t.Fatalf("peerA PushCoordRefs: %v", err)
+	}
+	if got := spy.fake.refHash("coord/feeds/peer-b"); got != b3Hash {
+		t.Fatalf("peer-b was rewound on remote! got %s, want %s", got, b3Hash)
+	}
+	if got := spy.fake.refHash("coord/feeds/peer-a"); got != a1Hash {
+		t.Fatalf("remote peer-a = %s, want %s", got, a1Hash)
+	}
+	// Only a1 should have been pushed (not stale b1), and coord/feed/head was
+	// already set on remote so it must not be touched again.
+	if len(spy.pushedObjects) != 1 || spy.pushedObjects[0] != a1Hash {
+		t.Fatalf("expected only a1 (%s) pushed, got %v", a1Hash, spy.pushedObjects)
+	}
+	if spy.updateRefsCalls != 1 || len(spy.updateBatches[0]) != 1 || spy.updateBatches[0][0] != "coord/feeds/peer-a" {
+		t.Fatalf("expected single update for coord/feeds/peer-a only, got batches=%v", spy.updateBatches)
+	}
+
+	// Also verify registered agent (c.AgentID == "peer-a") never pushes peer-c's shard
+	// even if peer-c does not exist on the remote.
+	peerA.AgentID = "peer-a"
+	if err := peerA.AppendFeed(FeedEvent{Event: "c1", AgentID: "peer-c"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := peerA.AppendFeed(FeedEvent{Event: "a2", AgentID: "peer-a"}); err != nil {
+		t.Fatal(err)
+	}
+	a2Hash, _ := peerA.Repo.ResolveRef(feedShardRef("peer-a"))
+	if err := peerA.PushCoordRefs(); err != nil {
+		t.Fatalf("peerA self-owned PushCoordRefs: %v", err)
+	}
+	if got := spy.fake.refHash("coord/feeds/peer-a"); got != a2Hash {
+		t.Fatalf("remote peer-a = %s, want %s", got, a2Hash)
+	}
+	if got := spy.fake.refHash("coord/feeds/peer-c"); got != "" {
+		t.Fatalf("registered peer-a should not push peer-c shard, got %s", got)
+	}
+}
+
+func TestPushCoordRefs_16ConcurrentAgentsNoFeedHeadContention(t *testing.T) {
+	spy, ts := newOrchardSpy(t)
+	defer ts.Close()
+
+	// Seed the remote once so coord/feed/head is already populated.
+	seed := newTestCoordinator(t)
+	if err := seed.Repo.SetRemote("origin", spy.baseURL(ts)); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.AppendFeed(FeedEvent{Event: "seed", AgentID: "seeder"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.PushCoordRefs(); err != nil {
+		t.Fatalf("seed PushCoordRefs: %v", err)
+	}
+	seedHead := spy.fake.refHash("coord/feed/head")
+	if seedHead == "" {
+		t.Fatal("expected initial compat coord/feed/head seed")
+	}
+
+	const numAgents = 16
+	agents := make([]*Coordinator, numAgents)
+	for i := 0; i < numAgents; i++ {
+		c := newTestCoordinator(t)
+		if err := c.Repo.SetRemote("origin", spy.baseURL(ts)); err != nil {
+			t.Fatal(err)
+		}
+		agentID := fmt.Sprintf("worker-%02d", i)
+		c.AgentID = agentID
+		if err := c.AppendFeed(FeedEvent{Event: "work", AgentID: agentID}); err != nil {
+			t.Fatal(err)
+		}
+		agents[i] = c
+	}
+
+	spy.resetCounts()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, numAgents)
+	for i := 0; i < numAgents; i++ {
+		wg.Add(1)
+		go func(c *Coordinator) {
+			defer wg.Done()
+			<-start
+			if err := c.PushCoordRefs(); err != nil {
+				errCh <- err
+			}
+		}(agents[i])
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Errorf("concurrent PushCoordRefs error: %v", err)
+	}
+	// Each of the 16 agents must issue exactly 1 UpdateRefs with ZERO contention on coord/feed/head.
+	if spy.updateRefsCalls != numAgents {
+		t.Fatalf("UpdateRefs calls = %d, want %d (zero retries across 16 concurrent agents)", spy.updateRefsCalls, numAgents)
+	}
+	for _, batch := range spy.updateBatches {
+		for _, refName := range batch {
+			if refName == feedHeadRelRef {
+				t.Fatalf("concurrent sharded push must not contend on %s (batch=%v)", feedHeadRelRef, batch)
+			}
+		}
+	}
+	if spy.fake.refHash("coord/feed/head") != seedHead {
+		t.Fatalf("coord/feed/head changed unexpectedly from %s to %s", seedHead, spy.fake.refHash("coord/feed/head"))
+	}
+	for i := 0; i < numAgents; i++ {
+		refName := fmt.Sprintf("coord/feeds/worker-%02d", i)
+		if spy.fake.refHash(refName) == "" {
+			t.Errorf("remote missing %s", refName)
+		}
+	}
+}
+
+func TestSanitizeFeedAgentID_AndCursorOverflowSafety(t *testing.T) {
+	cases := []string{".", "..", "../etc/passwd", "agent.lock", "a/b\\c", "_epoch", "bad name!"}
+	for _, raw := range cases {
+		sanitized := sanitizeFeedAgentID(raw)
+		if sanitized == "" || sanitized == "." || sanitized == ".." || sanitized == "_epoch" {
+			t.Fatalf("sanitizeFeedAgentID(%q) = %q (unsafe)", raw, sanitized)
+		}
+		if strings.HasSuffix(sanitized, ".lock") || strings.ContainsAny(sanitized, "./\\ ") {
+			t.Fatalf("sanitizeFeedAgentID(%q) = %q contains unsafe characters", raw, sanitized)
+		}
+		for i := 0; i < len(sanitized); i++ {
+			ch := sanitized[i]
+			valid := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'
+			if !valid {
+				t.Fatalf("sanitizeFeedAgentID(%q) = %q contains non-[A-Za-z0-9_-] byte %q", raw, sanitized, ch)
+			}
+		}
+	}
+	if sanitizeFeedAgentID("agent.lock") == sanitizeFeedAgentID("agent_lock") {
+		t.Fatal("agent.lock should not collide with agent_lock")
+	}
+
+	// End-to-end AppendFeed + WalkFeed + SaveCursor + writeOverflow with "." and "evil.lock" and traversal IDs.
+	c := newTestCoordinator(t)
+	for _, id := range []string{".", "evil.lock", "../../escape.lock"} {
+		if err := c.AppendFeed(FeedEvent{Event: "safe_event", AgentID: id}); err != nil {
+			t.Fatalf("AppendFeed(%q): %v", id, err)
+		}
+		if err := c.SaveCursor(id, "deadbeef"); err != nil {
+			t.Fatalf("SaveCursor(%q): %v", id, err)
+		}
+		got, err := c.LoadCursor(id)
+		if err != nil || got != "deadbeef" {
+			t.Fatalf("LoadCursor(%q) = (%q, %v), want (deadbeef, nil)", id, got, err)
+		}
+		if err := c.writeOverflow(FeedEvent{Event: "ov", AgentID: id}); err != nil {
+			t.Fatalf("writeOverflow(%q): %v", id, err)
+		}
+	}
+
+	// All 3 events must be discoverable by WalkFeed (not silently skipped as .lock!).
+	events, err := c.WalkFeed("", 20)
+	if err != nil {
+		t.Fatalf("WalkFeed: %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("WalkFeed returned %d events for edge-case agent IDs, want 3", len(events))
+	}
+	// Cursor and overflow files must stay strictly inside their directories.
+	cursorEntries, err := os.ReadDir(filepath.Join(c.Repo.GraftDir, "coord", "cursor"))
+	if err != nil || len(cursorEntries) != 3 {
+		t.Fatalf("expected 3 sanitized cursor files, got %d (err=%v)", len(cursorEntries), err)
+	}
+	overflowEntries, err := os.ReadDir(filepath.Join(c.Repo.GraftDir, "coord", "feed-overflow"))
+	if err != nil || len(overflowEntries) != 3 {
+		t.Fatalf("expected 3 sanitized overflow files, got %d (err=%v)", len(overflowEntries), err)
+	}
+}
+
+func TestWalkFeedSinceHash_PreservesUnobservedOlderPeerEvent(t *testing.T) {
+	c := newTestCoordinator(t)
+
+	writeRaw := func(ref string, entry FeedEntry) object.Hash {
+		data, err := json.Marshal(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := c.Repo.Store.WriteBlob(&object.Blob{Data: data})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Repo.UpdateRef(ref, h); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	// Shard B: B0 (t=10s) -> B1 (t=15s, stamped before A1 but NOT observed by A1).
+	b0 := writeRaw(feedShardRef("peer-b"), FeedEntry{
+		Event:     FeedEvent{Event: "b0", AgentID: "peer-b"},
+		Timestamp: t0.Add(10 * time.Second),
+	})
+	b1 := writeRaw(feedShardRef("peer-b"), FeedEntry{
+		Parent:    string(b0),
+		Event:     FeedEvent{Event: "b1_late", AgentID: "peer-b"},
+		Timestamp: t0.Add(15 * time.Second),
+	})
+
+	// Shard A: A1 (t=20s, causally observed B0 only, NOT B1) -> A2 (t=30s).
+	a1 := writeRaw(feedShardRef("peer-a"), FeedEntry{
+		Event:        FeedEvent{Event: "a1", AgentID: "peer-a"},
+		Timestamp:    t0.Add(20 * time.Second),
+		ObservedTips: map[string]string{"peer-b": string(b0)},
+	})
+	a2 := writeRaw(feedShardRef("peer-a"), FeedEntry{
+		Parent:    string(a1),
+		Event:     FeedEvent{Event: "a2", AgentID: "peer-a"},
+		Timestamp: t0.Add(30 * time.Second),
+	})
+
+	// WalkFeed(since=a1) must return BOTH a2 AND unobserved b1_late (not drop b1_late!),
+	// while stopping peer-a at a1 and stopping peer-b at causally-observed b0.
+	got, err := c.WalkFeed(string(a1), 20)
+	if err != nil {
+		t.Fatalf("WalkFeed(a1): %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("WalkFeed(a1) returned %d events (%+v), want 2 [a2, b1_late]", len(got), got)
+	}
+	if got[0].FeedHash != string(a2) || got[1].FeedHash != string(b1) {
+		t.Fatalf("WalkFeed(a1) = [%s, %s], want [%s, %s]", got[0].Event, got[1].Event, "a2", "b1_late")
+	}
+}
+
+func TestPruneFeed_PreservesEpochCheckpointsAndLiveCursors(t *testing.T) {
+	c := newTestCoordinator(t)
+
+	for _, name := range []string{"e1", "e2", "e3"} {
+		if err := c.AppendFeed(FeedEvent{Event: name, AgentID: "agent-p"}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	cp1, err := c.WriteFeedEpochCheckpoint()
+	if err != nil {
+		t.Fatalf("WriteFeedEpochCheckpoint: %v", err)
+	}
+	if err := c.AppendFeed(FeedEvent{Event: "e4_post", AgentID: "agent-p"}); err != nil {
+		t.Fatal(err)
+	}
+
+	allBefore, err := c.WalkFeed("", 10)
+	if err != nil || len(allBefore) != 4 {
+		t.Fatalf("expected 4 events before prune, got %d (err=%v)", len(allBefore), err)
+	}
+	// Save a live cursor at e3 (index 1, will be kept) and a stale cursor at e1 (index 3, will be pruned).
+	if err := c.SaveCursor("live-reader", allBefore[1].FeedHash); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SaveCursor("stale-reader", allBefore[3].FeedHash); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prune to keep 2 newest (e4_post, e3), pruning e2 and e1.
+	pruned, err := c.PruneFeed(2)
+	if err != nil {
+		t.Fatalf("PruneFeed(2): %v", err)
+	}
+	if pruned != 2 {
+		t.Fatalf("pruned = %d, want 2", pruned)
+	}
+
+	// Epoch checkpoint #1 must be refreshed so WalkFeedSinceEpoch(1) still returns ONLY e4_post!
+	postEpoch, err := c.WalkFeedSinceEpoch(cp1.Epoch, 10)
+	if err != nil {
+		t.Fatalf("WalkFeedSinceEpoch after prune: %v", err)
+	}
+	if len(postEpoch) != 1 || postEpoch[0].Event != "e4_post" {
+		t.Fatalf("WalkFeedSinceEpoch(1) after prune = %+v, want [e4_post]", postEpoch)
+	}
+
+	// Live cursor at kept e3 must still return ONLY e4_post!
+	liveEvents, err := c.WalkFeedSinceCursor("live-reader", 10)
+	if err != nil {
+		t.Fatalf("WalkFeedSinceCursor(live-reader): %v", err)
+	}
+	if len(liveEvents) != 1 || liveEvents[0].Event != "e4_post" {
+		t.Fatalf("WalkFeedSinceCursor(live-reader) = %+v, want [e4_post]", liveEvents)
+	}
+
+	// Stale cursor at pruned e1 must gracefully reset and return both kept events.
+	staleEvents, err := c.WalkFeedSinceCursor("stale-reader", 10)
+	if err != nil {
+		t.Fatalf("WalkFeedSinceCursor(stale-reader): %v", err)
+	}
+	if len(staleEvents) != 2 {
+		t.Fatalf("WalkFeedSinceCursor(stale-reader) returned %d events, want 2", len(staleEvents))
 	}
 }
