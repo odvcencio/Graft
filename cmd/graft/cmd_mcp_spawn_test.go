@@ -541,3 +541,144 @@ func waitForMCPSpawnFile(path, needle string, timeout time.Duration) (string, bo
 	data, _ := os.ReadFile(filepath.Clean(path))
 	return string(data), false
 }
+
+func TestMCPSpawn_OverlaySandboxSchemaAndLifecycle(t *testing.T) {
+	// Verify graft_spawn MCP tool schema exposes the overlay sandbox arguments.
+	var spawnTool *mcpTool
+	for _, tool := range mcpSpawnToolDefs() {
+		if tool.Name == "graft_spawn" {
+			copied := tool
+			spawnTool = &copied
+			break
+		}
+	}
+	if spawnTool == nil {
+		t.Fatal("missing graft_spawn tool definition")
+	}
+	props, ok := spawnTool.InputSchema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("graft_spawn InputSchema missing properties: %#v", spawnTool.InputSchema)
+	}
+	for _, key := range []string{"use_overlay_sandbox", "leased_paths", "use_kernel_overlay"} {
+		if _, exists := props[key]; !exists {
+			t.Fatalf("graft_spawn schema missing property %q", key)
+		}
+	}
+
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	dir := t.TempDir()
+	r, err := repo.Init(dir)
+	if err != nil {
+		t.Fatalf("repo.Init: %v", err)
+	}
+	if err := coordd.SaveGuardConfig(r.GraftDir, &coordd.GuardConfig{
+		Mode:             "enforce",
+		PreferredBackend: "container",
+	}); err != nil {
+		t.Fatalf("SaveGuardConfig: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(r.GraftDir, "coord"), 0o755); err != nil {
+		t.Fatalf("MkdirAll coord: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(r.GraftDir, "coord", "agent-id"), []byte("agent-parent"), 0o644); err != nil {
+		t.Fatalf("write agent-id: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "pkg", "worker"), 0o755); err != nil {
+		t.Fatalf("MkdirAll pkg/worker: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pkg", "worker", "work.go"), []byte("package worker\n\nfunc Run() {}\n"), 0o644); err != nil {
+		t.Fatalf("write work.go: %v", err)
+	}
+
+	restore := chdirForTest(t, dir)
+	defer restore()
+
+	resultAny, err := mcpDispatchAll(false, "graft_spawn", map[string]any{
+		"name":                "overlay-mcp-child",
+		"command":             "printf",
+		"args":                []any{"hello"},
+		"runtime":             "detached",
+		"launch":              "lease",
+		"use_overlay_sandbox": true,
+		"leased_paths":        []any{"pkg/worker"},
+		"use_kernel_overlay":  false,
+	})
+	if err != nil {
+		t.Fatalf("mcpDispatchAll graft_spawn (overlay): %v", err)
+	}
+
+	result := decodeMCPSpawnResult(t, resultAny)
+	if result.Status != "authorized" {
+		t.Fatalf("Status = %q, want authorized", result.Status)
+	}
+	if result.OverlaySandboxPath == "" {
+		t.Fatal("OverlaySandboxPath is empty, want prepared overlay sandbox dir")
+	}
+	if result.OverlayMode != coordd.OverlayModePortable {
+		t.Fatalf("OverlayMode = %q, want %q", result.OverlayMode, coordd.OverlayModePortable)
+	}
+	if len(result.OverlayLeasedPaths) != 1 || result.OverlayLeasedPaths[0] != "pkg/worker" {
+		t.Fatalf("OverlayLeasedPaths = %v, want [pkg/worker]", result.OverlayLeasedPaths)
+	}
+	if result.Record == nil || result.Record.OverlaySandboxPath != result.OverlaySandboxPath {
+		t.Fatalf("Record overlay metadata mismatch: %#v", result.Record)
+	}
+	if _, err := os.Stat(result.OverlaySandboxPath); err != nil {
+		t.Fatalf("expected overlay sandbox directory to exist: %v", err)
+	}
+
+	// Finish via MCP tool and verify teardown cleans up the overlay sandbox dir.
+	finishAny, err := mcpDispatchAll(false, "graft_spawn_finish", map[string]any{
+		"id":     result.Record.ID,
+		"status": "completed",
+	})
+	if err != nil {
+		t.Fatalf("mcpDispatchAll graft_spawn_finish: %v", err)
+	}
+	finished := decodeMCPSpawnRecord(t, finishAny)
+	if finished.Status != "completed" {
+		t.Fatalf("finished.Status = %q, want completed", finished.Status)
+	}
+	if _, err := os.Stat(result.OverlaySandboxPath); !os.IsNotExist(err) {
+		t.Fatalf("expected graft_spawn_finish to clean up overlay sandbox %s, stat err=%v", result.OverlaySandboxPath, err)
+	}
+}
+
+func TestMCPSpawn_OverlaySandboxRejectsUnsafeLeasedPaths(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	dir := t.TempDir()
+	r, err := repo.Init(dir)
+	if err != nil {
+		t.Fatalf("repo.Init: %v", err)
+	}
+	if err := coordd.SaveGuardConfig(r.GraftDir, &coordd.GuardConfig{
+		Mode:             "enforce",
+		PreferredBackend: "container",
+	}); err != nil {
+		t.Fatalf("SaveGuardConfig: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(r.GraftDir, "coord"), 0o755); err != nil {
+		t.Fatalf("MkdirAll coord: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(r.GraftDir, "coord", "agent-id"), []byte("agent-parent"), 0o644); err != nil {
+		t.Fatalf("write agent-id: %v", err)
+	}
+
+	restore := chdirForTest(t, dir)
+	defer restore()
+
+	for _, badPath := range []string{".graft/HEAD", "../escape.go"} {
+		_, err := mcpDispatchAll(false, "graft_spawn", map[string]any{
+			"name":                "bad-overlay-child",
+			"command":             "printf",
+			"args":                []any{"hello"},
+			"runtime":             "detached",
+			"launch":              "lease",
+			"use_overlay_sandbox": true,
+			"leased_paths":        []any{badPath},
+		})
+		if err == nil {
+			t.Fatalf("expected error for unsafe leased_path %q, got nil", badPath)
+		}
+	}
+}

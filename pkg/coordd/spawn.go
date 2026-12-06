@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/odvcencio/graft/pkg/coord"
+	"github.com/odvcencio/graft/pkg/object"
 	"github.com/odvcencio/graft/pkg/repo"
 	"m31labs.dev/arbiter"
 	"m31labs.dev/arbiter/govern"
@@ -25,13 +26,16 @@ import (
 var defaultSpawnPolicySource []byte
 
 type SpawnRequest struct {
-	Name             string   `json:"name"`
-	Command          []string `json:"command"`
-	RequestedProfile string   `json:"requested_profile,omitempty"`
-	Runtime          string   `json:"runtime,omitempty"`
-	Launch           string   `json:"launch,omitempty"`
-	BootstrapCoord   bool     `json:"bootstrap_coord,omitempty"`
-	TaskID           string   `json:"task_id,omitempty"`
+	Name              string   `json:"name"`
+	Command           []string `json:"command"`
+	RequestedProfile  string   `json:"requested_profile,omitempty"`
+	Runtime           string   `json:"runtime,omitempty"`
+	Launch            string   `json:"launch,omitempty"`
+	BootstrapCoord    bool     `json:"bootstrap_coord,omitempty"`
+	TaskID            string   `json:"task_id,omitempty"`
+	UseOverlaySandbox bool     `json:"use_overlay_sandbox,omitempty"`
+	LeasedPaths       []string `json:"leased_paths,omitempty"`
+	UseKernelOverlay  bool     `json:"use_kernel_overlay,omitempty"`
 }
 
 type SpawnPolicyInput struct {
@@ -117,46 +121,91 @@ type SpawnRecord struct {
 	PID              int                   `json:"pid,omitempty"`
 	ContainerRuntime string                `json:"container_runtime,omitempty"`
 	ContainerID      string                `json:"container_id,omitempty"`
-	StdoutPath       string                `json:"stdout_path,omitempty"`
-	StderrPath       string                `json:"stderr_path,omitempty"`
-	SnapshotID       string                `json:"snapshot_id,omitempty"`
-	StartedAt        time.Time             `json:"started_at"`
+	StdoutPath         string                `json:"stdout_path,omitempty"`
+	StderrPath         string                `json:"stderr_path,omitempty"`
+	SnapshotID         string                `json:"snapshot_id,omitempty"`
+	OverlaySandboxPath string                `json:"overlay_sandbox_path,omitempty"`
+	OverlayStateRoot   string                `json:"overlay_state_root,omitempty"`
+	OverlayUpperDir    string                `json:"overlay_upper_dir,omitempty"`
+	OverlayLeasedPaths []string              `json:"overlay_leased_paths,omitempty"`
+	OverlayMode        OverlayMode           `json:"overlay_mode,omitempty"`
+	StartedAt          time.Time             `json:"started_at"`
+}
+
+// OverlaySandbox reconstructs a PreparedOverlaySandbox handle from the
+// persisted overlay metadata on the spawn record, or returns nil if this spawn
+// does not use an ephemeral overlay sandbox.
+func (r *SpawnRecord) OverlaySandbox() *PreparedOverlaySandbox {
+	if r == nil || strings.TrimSpace(r.OverlaySandboxPath) == "" {
+		return nil
+	}
+	agentDir := filepath.Clean(r.OverlaySandboxPath)
+	stateRoot := strings.TrimSpace(r.OverlayStateRoot)
+	if stateRoot == "" {
+		stateRoot = filepath.Dir(agentDir)
+	}
+	upperDir := strings.TrimSpace(r.OverlayUpperDir)
+	if upperDir == "" {
+		upperDir = filepath.Join(agentDir, "upper")
+	}
+	mode := r.OverlayMode
+	if mode == "" {
+		mode = OverlayModePortable
+	}
+	return &PreparedOverlaySandbox{
+		AgentID:     filepath.Base(agentDir),
+		Mode:        mode,
+		BaseRootDir: r.RepoRoot,
+		StateRoot:   filepath.Clean(stateRoot),
+		AgentDir:    agentDir,
+		UpperDir:    filepath.Clean(upperDir),
+		WorkDir:     filepath.Join(agentDir, "work"),
+		MergedDir:   filepath.Join(agentDir, "merged"),
+		LeasedPaths: append([]string(nil), r.OverlayLeasedPaths...),
+	}
 }
 
 type SpawnResult struct {
-	ActionInput      ActionPolicyInput     `json:"action_input"`
-	ActionDecision   *ActionPolicyDecision `json:"action_decision,omitempty"`
-	SpawnInput       SpawnPolicyInput      `json:"spawn_input"`
-	SpawnDecision    *SpawnPolicyDecision  `json:"spawn_decision,omitempty"`
-	LaunchMode       string                `json:"launch_mode,omitempty"`
-	Backend          string                `json:"backend,omitempty"`
-	RequestedRuntime string                `json:"requested_runtime,omitempty"`
-	RequestedProfile RuntimeProfile        `json:"requested_profile,omitempty"`
-	EffectiveProfile RuntimeProfile        `json:"effective_profile,omitempty"`
-	Degradations     []string              `json:"degradations,omitempty"`
-	SnapshotID       string                `json:"snapshot_id,omitempty"`
-	Record           *SpawnRecord          `json:"record,omitempty"`
+	ActionInput        ActionPolicyInput       `json:"action_input"`
+	ActionDecision     *ActionPolicyDecision   `json:"action_decision,omitempty"`
+	SpawnInput         SpawnPolicyInput        `json:"spawn_input"`
+	SpawnDecision      *SpawnPolicyDecision    `json:"spawn_decision,omitempty"`
+	LaunchMode         string                  `json:"launch_mode,omitempty"`
+	Backend            string                  `json:"backend,omitempty"`
+	RequestedRuntime   string                  `json:"requested_runtime,omitempty"`
+	RequestedProfile   RuntimeProfile          `json:"requested_profile,omitempty"`
+	EffectiveProfile   RuntimeProfile          `json:"effective_profile,omitempty"`
+	Degradations       []string                `json:"degradations,omitempty"`
+	SnapshotID         string                  `json:"snapshot_id,omitempty"`
+	OverlaySandboxPath string                  `json:"overlay_sandbox_path,omitempty"`
+	OverlayLeasedPaths []string                `json:"overlay_leased_paths,omitempty"`
+	OverlayMode        OverlayMode             `json:"overlay_mode,omitempty"`
+	OverlaySandbox     *PreparedOverlaySandbox `json:"overlay_sandbox,omitempty"`
+	Record             *SpawnRecord            `json:"record,omitempty"`
 }
 
 type SpawnLease struct {
-	ID               string            `json:"id"`
-	Name             string            `json:"name"`
-	LaunchMode       string            `json:"launch_mode,omitempty"`
-	BootstrapCoord   bool              `json:"bootstrap_coord,omitempty"`
-	ParentAgentID    string            `json:"parent_agent_id,omitempty"`
-	ParentSpawnID    string            `json:"parent_spawn_id,omitempty"`
-	ChildAgentID     string            `json:"child_agent_id,omitempty"`
-	ChildAgentName   string            `json:"child_agent_name,omitempty"`
-	RepoRoot         string            `json:"repo_root,omitempty"`
-	Command          []string          `json:"command,omitempty"`
-	Backend          string            `json:"backend,omitempty"`
-	RequestedRuntime string            `json:"requested_runtime,omitempty"`
-	RequestedProfile RuntimeProfile    `json:"requested_profile,omitempty"`
-	EffectiveProfile RuntimeProfile    `json:"effective_profile,omitempty"`
-	SnapshotID       string            `json:"snapshot_id,omitempty"`
-	Status           string            `json:"status,omitempty"`
-	Task             *SpawnTaskBinding `json:"task,omitempty"`
-	Env              map[string]string `json:"env,omitempty"`
+	ID                 string            `json:"id"`
+	Name               string            `json:"name"`
+	LaunchMode         string            `json:"launch_mode,omitempty"`
+	BootstrapCoord     bool              `json:"bootstrap_coord,omitempty"`
+	ParentAgentID      string            `json:"parent_agent_id,omitempty"`
+	ParentSpawnID      string            `json:"parent_spawn_id,omitempty"`
+	ChildAgentID       string            `json:"child_agent_id,omitempty"`
+	ChildAgentName     string            `json:"child_agent_name,omitempty"`
+	RepoRoot           string            `json:"repo_root,omitempty"`
+	Command            []string          `json:"command,omitempty"`
+	Backend            string            `json:"backend,omitempty"`
+	RequestedRuntime   string            `json:"requested_runtime,omitempty"`
+	RequestedProfile   RuntimeProfile    `json:"requested_profile,omitempty"`
+	EffectiveProfile   RuntimeProfile    `json:"effective_profile,omitempty"`
+	SnapshotID         string            `json:"snapshot_id,omitempty"`
+	OverlaySandboxPath string            `json:"overlay_sandbox_path,omitempty"`
+	OverlayLeasedPaths []string          `json:"overlay_leased_paths,omitempty"`
+	OverlayMode        OverlayMode       `json:"overlay_mode,omitempty"`
+	Status             string            `json:"status,omitempty"`
+	Task               *SpawnTaskBinding `json:"task,omitempty"`
+	Env                map[string]string `json:"env,omitempty"`
 }
 
 type SpawnView struct {
@@ -253,24 +302,27 @@ func BuildSpawnLease(record *SpawnRecord) *SpawnLease {
 		task = &copied
 	}
 	lease := &SpawnLease{
-		ID:               record.ID,
-		Name:             record.Name,
-		LaunchMode:       record.LaunchMode,
-		BootstrapCoord:   record.BootstrapCoord,
-		ParentAgentID:    record.ParentAgentID,
-		ParentSpawnID:    record.ParentSpawnID,
-		ChildAgentID:     record.ChildAgentID,
-		ChildAgentName:   record.ChildAgentName,
-		RepoRoot:         record.RepoRoot,
-		Command:          append([]string(nil), record.Command...),
-		Backend:          record.Backend,
-		RequestedRuntime: record.RequestedRuntime,
-		RequestedProfile: record.RequestedProfile,
-		EffectiveProfile: record.EffectiveProfile,
-		SnapshotID:       record.SnapshotID,
-		Status:           record.Status,
-		Task:             task,
-		Env:              map[string]string{},
+		ID:                 record.ID,
+		Name:               record.Name,
+		LaunchMode:         record.LaunchMode,
+		BootstrapCoord:     record.BootstrapCoord,
+		ParentAgentID:      record.ParentAgentID,
+		ParentSpawnID:      record.ParentSpawnID,
+		ChildAgentID:       record.ChildAgentID,
+		ChildAgentName:     record.ChildAgentName,
+		RepoRoot:           record.RepoRoot,
+		Command:            append([]string(nil), record.Command...),
+		Backend:            record.Backend,
+		RequestedRuntime:   record.RequestedRuntime,
+		RequestedProfile:   record.RequestedProfile,
+		EffectiveProfile:   record.EffectiveProfile,
+		SnapshotID:         record.SnapshotID,
+		OverlaySandboxPath: record.OverlaySandboxPath,
+		OverlayLeasedPaths: append([]string(nil), record.OverlayLeasedPaths...),
+		OverlayMode:        record.OverlayMode,
+		Status:             record.Status,
+		Task:               task,
+		Env:                map[string]string{},
 	}
 	addSpawnLeaseEnv(lease.Env, record)
 	return lease
@@ -595,6 +647,225 @@ func RecordSpawnPreflightDecision(graftDir string, input SpawnPolicyInput, decis
 	})
 }
 
+// Spawn starts or authorizes a governed child workstream on the daemon's
+// repository, dispatching to AuthorizeSpawn for lease launches or SpawnDetached
+// otherwise.
+func (d *Daemon) Spawn(activeAgentID string, req SpawnRequest) (*SpawnResult, error) {
+	if d == nil || d.repo == nil {
+		return nil, fmt.Errorf("spawn requires an open repo")
+	}
+	if normalizeSpawnLaunch(req.Launch) == "lease" {
+		return AuthorizeSpawn(d.repo, activeAgentID, req)
+	}
+	return SpawnDetached(d.repo, activeAgentID, req)
+}
+
+// SyncOverlayDraftToSpeculativeMatrix inspects sandbox.SyncBackDiff(), builds
+// a pure object-store draft tree reflecting the agent's mutated leased files
+// (without touching the main working directory or .graft/index), and reports
+// that draft tree into the daemon's SpeculativeMergeMatrix to surface live
+// pairwise conflicts and semantic duplicates.
+func (d *Daemon) SyncOverlayDraftToSpeculativeMatrix(agentID string, sandbox *PreparedOverlaySandbox) (object.Hash, []SpeculativeCollision, error) {
+	if d == nil || d.repo == nil {
+		return "", nil, fmt.Errorf("sync overlay draft: nil daemon or repository")
+	}
+	if sandbox == nil {
+		return "", nil, fmt.Errorf("sync overlay draft: nil overlay sandbox")
+	}
+	agentID = strings.TrimSpace(agentID)
+	if agentID == "" {
+		agentID = strings.TrimSpace(sandbox.AgentID)
+	}
+	if agentID == "" {
+		return "", nil, fmt.Errorf("sync overlay draft: agent ID is required")
+	}
+
+	matrix := d.SpeculativeMatrix()
+	baseTree := matrix.BaseTree()
+	if baseTree == "" {
+		resolved, err := resolveHeadTreeHash(d.repo)
+		if err != nil {
+			return "", nil, fmt.Errorf("sync overlay draft: resolve base tree: %w", err)
+		}
+		if resolved == "" {
+			return "", nil, fmt.Errorf("sync overlay draft: base tree is not set")
+		}
+		matrix.SetBaseTree(resolved)
+		baseTree = resolved
+	}
+
+	diffs, err := sandbox.SyncBackDiff()
+	if err != nil {
+		return "", nil, fmt.Errorf("sync overlay draft: inspect overlay diff: %w", err)
+	}
+
+	draftTreeHash, err := buildOverlayDraftTree(d.repo, baseTree, sandbox, diffs)
+	if err != nil {
+		return "", nil, fmt.Errorf("sync overlay draft: build draft tree: %w", err)
+	}
+
+	collisions, err := d.ReportAgentDraftTree(agentID, draftTreeHash)
+	if err != nil {
+		return draftTreeHash, collisions, fmt.Errorf("sync overlay draft: report draft tree: %w", err)
+	}
+	return draftTreeHash, collisions, nil
+}
+
+// buildOverlayDraftTree applies overlay sandbox diffs on top of baseTree purely
+// inside r.Store, returning a new immutable root TreeObj hash without modifying
+// the working tree or staging index.
+func buildOverlayDraftTree(r *repo.Repo, baseTree object.Hash, sandbox *PreparedOverlaySandbox, diffs []OverlayFileDiff) (object.Hash, error) {
+	if len(diffs) == 0 {
+		return baseTree, nil
+	}
+
+	baseEntries, err := r.FlattenTree(baseTree)
+	if err != nil {
+		return "", fmt.Errorf("flatten base tree %s: %w", baseTree, err)
+	}
+
+	entriesByPath := make(map[string]repo.TreeFileEntry, len(baseEntries)+len(diffs))
+	for _, entry := range baseEntries {
+		entriesByPath[entry.Path] = entry
+	}
+
+	upperRoot := filepath.Clean(sandbox.UpperDir)
+	for _, diff := range diffs {
+		relPath := strings.TrimSpace(diff.Path)
+		if relPath == "" || strings.HasPrefix(relPath, "/") || strings.Contains(relPath, "\\") {
+			return "", fmt.Errorf("invalid diff path %q", diff.Path)
+		}
+
+		switch diff.Kind {
+		case OverlayChangeDeleted:
+			delete(entriesByPath, relPath)
+		case OverlayChangeAdded, OverlayChangeModified:
+			upperPath := diff.UpperPath
+			if strings.TrimSpace(upperPath) == "" {
+				upperPath = filepath.Join(upperRoot, filepath.FromSlash(relPath))
+			}
+			upperPath = filepath.Clean(upperPath)
+			if !isSubpathOrEqual(upperRoot, upperPath) {
+				return "", fmt.Errorf("upper file %q escapes sandbox upper dir %q", upperPath, upperRoot)
+			}
+
+			info, err := os.Lstat(upperPath)
+			if err != nil {
+				return "", fmt.Errorf("stat upper file %s: %w", relPath, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("symlink not permitted in overlay draft path %s", relPath)
+			}
+			if !info.Mode().IsRegular() {
+				return "", fmt.Errorf("non-regular file not permitted in overlay draft path %s", relPath)
+			}
+
+			data, err := os.ReadFile(upperPath)
+			if err != nil {
+				return "", fmt.Errorf("read upper file %s: %w", relPath, err)
+			}
+			blobHash, err := r.Store.WriteBlob(&object.Blob{Data: data})
+			if err != nil {
+				return "", fmt.Errorf("write draft blob %s: %w", relPath, err)
+			}
+
+			mode := object.TreeModeFile
+			if info.Mode().Perm()&0o111 != 0 {
+				mode = object.TreeModeExecutable
+			}
+			entriesByPath[relPath] = repo.TreeFileEntry{
+				Path:     relPath,
+				BlobHash: blobHash,
+				Mode:     mode,
+			}
+		default:
+			return "", fmt.Errorf("unsupported overlay change kind %q for %s", diff.Kind, relPath)
+		}
+	}
+
+	type draftDirNode struct {
+		files map[string]repo.TreeFileEntry
+		dirs  map[string]*draftDirNode
+	}
+	newDirNode := func() *draftDirNode {
+		return &draftDirNode{
+			files: make(map[string]repo.TreeFileEntry),
+			dirs:  make(map[string]*draftDirNode),
+		}
+	}
+
+	root := newDirNode()
+	sortedPaths := make([]string, 0, len(entriesByPath))
+	for p := range entriesByPath {
+		sortedPaths = append(sortedPaths, p)
+	}
+	sort.Strings(sortedPaths)
+
+	for _, relPath := range sortedPaths {
+		entry := entriesByPath[relPath]
+		parts := strings.Split(relPath, "/")
+		cur := root
+		for _, seg := range parts[:len(parts)-1] {
+			if seg == "" || seg == "." || seg == ".." {
+				return "", fmt.Errorf("invalid path segment %q in %q", seg, relPath)
+			}
+			if _, fileExists := cur.files[seg]; fileExists {
+				return "", fmt.Errorf("path conflict between file and directory at %q", relPath)
+			}
+			next, ok := cur.dirs[seg]
+			if !ok {
+				next = newDirNode()
+				cur.dirs[seg] = next
+			}
+			cur = next
+		}
+		leaf := parts[len(parts)-1]
+		if leaf == "" || leaf == "." || leaf == ".." {
+			return "", fmt.Errorf("invalid filename %q in %q", leaf, relPath)
+		}
+		if _, dirExists := cur.dirs[leaf]; dirExists {
+			return "", fmt.Errorf("path conflict between directory and file at %q", relPath)
+		}
+		cur.files[leaf] = entry
+	}
+
+	var writeTreeNode func(n *draftDirNode) (object.Hash, error)
+	writeTreeNode = func(n *draftDirNode) (object.Hash, error) {
+		entries := make([]object.TreeEntry, 0, len(n.files)+len(n.dirs))
+		for name, fileEntry := range n.files {
+			mode := fileEntry.Mode
+			if mode == "" {
+				mode = object.TreeModeFile
+			}
+			entries = append(entries, object.TreeEntry{
+				Name:           name,
+				IsDir:          false,
+				Mode:           mode,
+				BlobHash:       fileEntry.BlobHash,
+				EntityListHash: fileEntry.EntityListHash,
+			})
+		}
+		for name, child := range n.dirs {
+			subHash, err := writeTreeNode(child)
+			if err != nil {
+				return "", err
+			}
+			entries = append(entries, object.TreeEntry{
+				Name:        name,
+				IsDir:       true,
+				Mode:        object.TreeModeDir,
+				SubtreeHash: subHash,
+			})
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			return entries[i].Name < entries[j].Name
+		})
+		return r.Store.WriteTree(&object.TreeObj{Entries: entries})
+	}
+
+	return writeTreeNode(root)
+}
+
 func SpawnDetached(r *repo.Repo, activeAgentID string, req SpawnRequest) (*SpawnResult, error) {
 	prepared, cfg, err := prepareSpawn(r, activeAgentID, req)
 	if err != nil {
@@ -602,19 +873,26 @@ func SpawnDetached(r *repo.Repo, activeAgentID string, req SpawnRequest) (*Spawn
 	}
 	result := prepared
 	record := result.Record
+	cleanupOverlayOnErr := func() {
+		if result.OverlaySandbox != nil {
+			_ = result.OverlaySandbox.Cleanup()
+		}
+	}
 
 	switch result.Backend {
 	case "host-direct":
 		pid, stdoutPath, stderrPath, err := startDetachedDirect(r, result.ActionInput, result.SpawnDecision.Action, result.RequestedProfile, result.EffectiveProfile, record)
 		if err != nil {
+			cleanupOverlayOnErr()
 			return result, err
 		}
 		record.PID = pid
 		record.StdoutPath = stdoutPath
 		record.StderrPath = stderrPath
 	case "host-bwrap":
-		pid, stdoutPath, stderrPath, err := startDetachedBwrap(r, result.ActionInput, result.SpawnDecision.Action, result.RequestedProfile, result.EffectiveProfile, record)
+		pid, stdoutPath, stderrPath, err := startDetachedBwrap(r, result.ActionInput, result.SpawnDecision.Action, result.RequestedProfile, result.EffectiveProfile, record, result.OverlaySandbox)
 		if err != nil {
+			cleanupOverlayOnErr()
 			return result, err
 		}
 		record.PID = pid
@@ -623,48 +901,58 @@ func SpawnDetached(r *repo.Repo, activeAgentID string, req SpawnRequest) (*Spawn
 	case "container":
 		runtimeName, containerID, err := startDetachedContainer(r, cfg, result.ActionInput, result.SpawnDecision.Action, result.RequestedProfile, result.EffectiveProfile, record)
 		if err != nil {
+			cleanupOverlayOnErr()
 			return result, err
 		}
 		record.ContainerRuntime = runtimeName
 		record.ContainerID = containerID
 	default:
+		cleanupOverlayOnErr()
 		return result, fmt.Errorf("unknown coordd backend %q", result.Backend)
 	}
 
 	if err := activateSpawnTaskBinding(r, record); err != nil {
+		cleanupOverlayOnErr()
 		return result, err
 	}
 
 	if err := SaveSpawnRecord(r.GraftDir, record); err != nil {
+		cleanupOverlayOnErr()
 		return result, err
 	}
 
+	eventData := map[string]any{
+		"id":                record.ID,
+		"name":              record.Name,
+		"launch_mode":       record.LaunchMode,
+		"bootstrap_coord":   record.BootstrapCoord,
+		"selector":          record.Selector,
+		"backend":           record.Backend,
+		"requested_runtime": record.RequestedRuntime,
+		"requested_profile": record.RequestedProfile,
+		"effective_profile": record.EffectiveProfile,
+		"degradations":      record.Degradations,
+		"pid":               record.PID,
+		"container_runtime": record.ContainerRuntime,
+		"container_id":      record.ContainerID,
+		"snapshot_id":       record.SnapshotID,
+		"parent_spawn_id":   record.ParentSpawnID,
+		"child_agent_id":    record.ChildAgentID,
+		"child_agent_name":  record.ChildAgentName,
+		"task":              record.Task,
+	}
+	if record.OverlaySandboxPath != "" {
+		eventData["overlay_sandbox_path"] = record.OverlaySandboxPath
+		eventData["overlay_leased_paths"] = record.OverlayLeasedPaths
+		eventData["overlay_mode"] = record.OverlayMode
+	}
 	_ = AppendEvent(r.GraftDir, Event{
 		ID:        newID(),
 		Type:      "spawn_started",
 		Timestamp: time.Now().UTC(),
 		RepoRoot:  r.RootDir,
 		AgentID:   activeAgentID,
-		Data: map[string]any{
-			"id":                record.ID,
-			"name":              record.Name,
-			"launch_mode":       record.LaunchMode,
-			"bootstrap_coord":   record.BootstrapCoord,
-			"selector":          record.Selector,
-			"backend":           record.Backend,
-			"requested_runtime": record.RequestedRuntime,
-			"requested_profile": record.RequestedProfile,
-			"effective_profile": record.EffectiveProfile,
-			"degradations":      record.Degradations,
-			"pid":               record.PID,
-			"container_runtime": record.ContainerRuntime,
-			"container_id":      record.ContainerID,
-			"snapshot_id":       record.SnapshotID,
-			"parent_spawn_id":   record.ParentSpawnID,
-			"child_agent_id":    record.ChildAgentID,
-			"child_agent_name":  record.ChildAgentName,
-			"task":              record.Task,
-		},
+		Data:      eventData,
 	})
 
 	result.Record = record
@@ -680,40 +968,53 @@ func AuthorizeSpawn(r *repo.Repo, activeAgentID string, req SpawnRequest) (*Spaw
 	record := result.Record
 	record.Status = "authorized"
 	record.LastHeartbeatAt = record.StartedAt
+	cleanupOverlayOnErr := func() {
+		if result.OverlaySandbox != nil {
+			_ = result.OverlaySandbox.Cleanup()
+		}
+	}
 
 	if record.BootstrapCoord {
 		if err := touchSpawnCoordIdentity(r, record); err != nil {
+			cleanupOverlayOnErr()
 			return result, err
 		}
 	}
 
 	if err := SaveSpawnRecord(r.GraftDir, record); err != nil {
+		cleanupOverlayOnErr()
 		return result, err
 	}
 
+	eventData := map[string]any{
+		"id":                record.ID,
+		"name":              record.Name,
+		"launch_mode":       record.LaunchMode,
+		"bootstrap_coord":   record.BootstrapCoord,
+		"selector":          record.Selector,
+		"backend":           record.Backend,
+		"requested_runtime": record.RequestedRuntime,
+		"requested_profile": record.RequestedProfile,
+		"effective_profile": record.EffectiveProfile,
+		"degradations":      record.Degradations,
+		"snapshot_id":       record.SnapshotID,
+		"parent_spawn_id":   record.ParentSpawnID,
+		"child_agent_id":    record.ChildAgentID,
+		"child_agent_name":  record.ChildAgentName,
+		"task":              record.Task,
+	}
+	if record.OverlaySandboxPath != "" {
+		eventData["overlay_sandbox_path"] = record.OverlaySandboxPath
+		eventData["overlay_leased_paths"] = record.OverlayLeasedPaths
+		eventData["overlay_mode"] = record.OverlayMode
+	}
 	_ = AppendEvent(r.GraftDir, Event{
 		ID:        newID(),
 		Type:      "spawn_authorized",
 		Timestamp: time.Now().UTC(),
 		RepoRoot:  r.RootDir,
 		AgentID:   activeAgentID,
-		Data: map[string]any{
-			"id":                record.ID,
-			"name":              record.Name,
-			"launch_mode":       record.LaunchMode,
-			"bootstrap_coord":   record.BootstrapCoord,
-			"selector":          record.Selector,
-			"backend":           record.Backend,
-			"requested_runtime": record.RequestedRuntime,
-			"requested_profile": record.RequestedProfile,
-			"effective_profile": record.EffectiveProfile,
-			"degradations":      record.Degradations,
-			"snapshot_id":       record.SnapshotID,
-			"parent_spawn_id":   record.ParentSpawnID,
-			"child_agent_id":    record.ChildAgentID,
-			"child_agent_name":  record.ChildAgentName,
-			"task":              record.Task,
-		},
+		Data:      eventData,
 	})
 
 	return result, nil
@@ -807,8 +1108,26 @@ func FinishSpawn(graftDir, id, status, childAgentID string) (*SpawnRecord, error
 		}
 	}
 
+	if sb := record.OverlaySandbox(); sb != nil {
+		if err := sb.Cleanup(); err != nil {
+			return nil, fmt.Errorf("cleanup overlay sandbox: %w", err)
+		}
+	}
+
 	if err := SaveSpawnRecord(graftDir, record); err != nil {
 		return nil, err
+	}
+	finishData := map[string]any{
+		"id":               record.ID,
+		"name":             record.Name,
+		"status":           record.Status,
+		"child_agent_id":   record.ChildAgentID,
+		"child_agent_name": record.ChildAgentName,
+		"task":             record.Task,
+	}
+	if record.OverlaySandboxPath != "" {
+		finishData["overlay_sandbox_path"] = record.OverlaySandboxPath
+		finishData["overlay_mode"] = record.OverlayMode
 	}
 	_ = AppendEvent(graftDir, Event{
 		ID:        newID(),
@@ -816,14 +1135,7 @@ func FinishSpawn(graftDir, id, status, childAgentID string) (*SpawnRecord, error
 		Timestamp: now,
 		RepoRoot:  record.RepoRoot,
 		AgentID:   record.ParentAgentID,
-		Data: map[string]any{
-			"id":               record.ID,
-			"name":             record.Name,
-			"status":           record.Status,
-			"child_agent_id":   record.ChildAgentID,
-			"child_agent_name": record.ChildAgentName,
-			"task":             record.Task,
-		},
+		Data:      finishData,
 	})
 	return record, nil
 }
@@ -991,12 +1303,47 @@ func prepareSpawn(r *repo.Repo, activeAgentID string, req SpawnRequest) (*SpawnR
 		}
 		record.Task = buildSpawnTaskBinding(task)
 	}
+	var overlaySandbox *PreparedOverlaySandbox
+	if req.UseOverlaySandbox {
+		sandbox, sbErr := PrepareOverlaySandbox(OverlaySandboxSpec{
+			BaseRootDir:      r.RootDir,
+			AgentID:          record.ID,
+			LeasedPaths:      req.LeasedPaths,
+			UseKernelOverlay: req.UseKernelOverlay,
+			Command:          append([]string(nil), actionInput.Action.Argv...),
+			WorkDir:          coorddSpawnDir(r),
+			Profile:          requestedProfile,
+		})
+		if sbErr != nil {
+			return result, nil, sbErr
+		}
+		overlaySandbox = sandbox
+		result.OverlaySandbox = sandbox
+		result.OverlaySandboxPath = sandbox.AgentDir
+		result.OverlayLeasedPaths = append([]string(nil), sandbox.LeasedPaths...)
+		result.OverlayMode = sandbox.Mode
+		record.OverlaySandboxPath = sandbox.AgentDir
+		record.OverlayStateRoot = sandbox.StateRoot
+		record.OverlayUpperDir = sandbox.UpperDir
+		record.OverlayLeasedPaths = append([]string(nil), sandbox.LeasedPaths...)
+		record.OverlayMode = sandbox.Mode
+		if sandbox.FallbackReason != "" {
+			result.Degradations = append(result.Degradations, sandbox.FallbackReason)
+			record.Degradations = append(record.Degradations, sandbox.FallbackReason)
+		}
+	}
 	if record.BootstrapCoord {
 		if err := bootstrapSpawnCoordIdentity(r, record); err != nil {
+			if overlaySandbox != nil {
+				_ = overlaySandbox.Cleanup()
+			}
 			return result, nil, err
 		}
 	}
 	if err := refreshSpawnTaskBinding(r, record); err != nil {
+		if overlaySandbox != nil {
+			_ = overlaySandbox.Cleanup()
+		}
 		return result, nil, err
 	}
 	result.Record = record
@@ -1377,7 +1724,7 @@ func startDetachedDirect(r *repo.Repo, input ActionPolicyInput, decisionAction s
 	return cmd.Process.Pid, stdoutPath, stderrPath, nil
 }
 
-func startDetachedBwrap(r *repo.Repo, input ActionPolicyInput, decisionAction string, requested, effective RuntimeProfile, record *SpawnRecord) (int, string, string, error) {
+func startDetachedBwrap(r *repo.Repo, input ActionPolicyInput, decisionAction string, requested, effective RuntimeProfile, record *SpawnRecord, overlaySandbox *PreparedOverlaySandbox) (int, string, string, error) {
 	if !canUseBwrap(r, requested) {
 		return 0, "", "", fmt.Errorf("host-bwrap backend unavailable")
 	}
@@ -1390,7 +1737,12 @@ func startDetachedBwrap(r *repo.Repo, input ActionPolicyInput, decisionAction st
 	defer stderrFile.Close()
 	defer devNull.Close()
 
-	args := buildDetachedBwrapArgs(r, input, requested)
+	var args []string
+	if overlaySandbox != nil && len(overlaySandbox.BwrapArgs) > 0 {
+		args = append([]string(nil), overlaySandbox.BwrapArgs...)
+	} else {
+		args = buildDetachedBwrapArgs(r, input, requested)
+	}
 	cmd := exec.Command("bwrap", args...)
 	cmd.Stdin = devNull
 	cmd.Stdout = stdoutFile
@@ -1524,6 +1876,18 @@ func addSpawnLeaseEnv(env map[string]string, record *SpawnRecord) {
 	}
 	if record.Task != nil && strings.TrimSpace(record.Task.ID) != "" {
 		env["GRAFT_COORDD_TASK_ID"] = record.Task.ID
+	}
+	if strings.TrimSpace(record.OverlaySandboxPath) != "" {
+		env["GRAFT_COORDD_OVERLAY_SANDBOX_PATH"] = record.OverlaySandboxPath
+		if strings.TrimSpace(record.OverlayUpperDir) != "" {
+			env["GRAFT_COORDD_OVERLAY_UPPER_DIR"] = record.OverlayUpperDir
+		}
+		if record.OverlayMode != "" {
+			env["GRAFT_COORDD_OVERLAY_MODE"] = string(record.OverlayMode)
+		}
+		if len(record.OverlayLeasedPaths) > 0 {
+			env["GRAFT_COORDD_OVERLAY_LEASED_PATHS"] = strings.Join(record.OverlayLeasedPaths, ",")
+		}
 	}
 	env["GRAFT_COORDD_GUARDED"] = "1"
 	if record.BootstrapCoord {

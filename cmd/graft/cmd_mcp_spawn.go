@@ -54,6 +54,21 @@ func mcpSpawnToolDefs() []mcpTool {
 						"type":        "string",
 						"description": "optional coord task id to bind to the child workstream",
 					},
+					"use_overlay_sandbox": map[string]any{
+						"type":        "boolean",
+						"description": "isolate the child workstream in an ephemeral scoped overlay sandbox instead of a full worktree copy",
+					},
+					"leased_paths": map[string]any{
+						"type":        "array",
+						"description": "repo-relative file or directory paths leased for mutation inside the overlay sandbox",
+						"items": map[string]any{
+							"type": "string",
+						},
+					},
+					"use_kernel_overlay": map[string]any{
+						"type":        "boolean",
+						"description": "request bubblewrap kernel overlayfs mode when supported (falls back to portable scoped-RW otherwise)",
+					},
 				},
 				"required": []string{"name", "command"},
 			},
@@ -247,13 +262,16 @@ func mcpToolSpawn(args map[string]any) (any, error) {
 
 	launchMode := strings.TrimSpace(mcpArgString(args, "launch"))
 	req := coordd.SpawnRequest{
-		Name:             name,
-		Command:          append([]string{command}, mcpArgStringSlice(args, "args")...),
-		RequestedProfile: strings.TrimSpace(mcpArgString(args, "profile")),
-		Runtime:          strings.TrimSpace(mcpArgString(args, "runtime")),
-		Launch:           launchMode,
-		BootstrapCoord:   mcpArgBool(args, "bootstrap_coord"),
-		TaskID:           strings.TrimSpace(mcpArgString(args, "task_id")),
+		Name:              name,
+		Command:           append([]string{command}, mcpArgStringSlice(args, "args")...),
+		RequestedProfile:  strings.TrimSpace(mcpArgString(args, "profile")),
+		Runtime:           strings.TrimSpace(mcpArgString(args, "runtime")),
+		Launch:            launchMode,
+		BootstrapCoord:    mcpArgBool(args, "bootstrap_coord"),
+		TaskID:            strings.TrimSpace(mcpArgString(args, "task_id")),
+		UseOverlaySandbox: mcpArgBool(args, "use_overlay_sandbox"),
+		LeasedPaths:       mcpArgStringSlice(args, "leased_paths"),
+		UseKernelOverlay:  mcpArgBool(args, "use_kernel_overlay"),
 	}
 
 	var (
