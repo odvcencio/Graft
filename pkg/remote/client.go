@@ -1057,8 +1057,11 @@ func (c *Client) doWithLimit(req *http.Request, expectedStatus int, maxBytes int
 	}
 	defer resp.Body.Close()
 	c.cacheServerMetadata(resp)
+	return readRemoteResponse(req, resp, expectedStatus, c.effectiveResponseLimit(maxBytes), expectedContentType)
+}
 
-	body, readErr := readAllLimited(resp.Body, c.effectiveResponseLimit(maxBytes))
+func readRemoteResponse(req *http.Request, resp *http.Response, expectedStatus int, maxBytes int64, expectedContentType string) ([]byte, error) {
+	body, readErr := readAllLimited(resp.Body, maxBytes)
 	if readErr != nil {
 		return nil, readErr
 	}

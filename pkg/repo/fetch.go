@@ -32,7 +32,7 @@ type FetchResult struct {
 //
 // For local-path remotes the source repository is opened directly and objects
 // are copied by walking the object graph, along with verified pack vector
-// sidecars. HTTP remotes use remote.Client and FetchIntoStore.
+// sidecars. HTTP remotes use remote.Client and fetch sidecars when advertised.
 func (r *Repo) Fetch(remoteName string) (*FetchResult, error) {
 	return r.FetchContext(context.Background(), remoteName)
 }
@@ -189,10 +189,6 @@ func (r *Repo) fetchFromRemote(ctx context.Context, remoteName, remoteURL string
 		return fmt.Errorf("fetch: list remote refs: %w", err)
 	}
 
-	if len(remoteRefs) == 0 {
-		return nil
-	}
-
 	// Collect wants from all remote refs.
 	wants := make([]object.Hash, 0, len(remoteRefs))
 	for _, h := range remoteRefs {
@@ -201,19 +197,21 @@ func (r *Repo) fetchFromRemote(ctx context.Context, remoteName, remoteURL string
 		}
 	}
 
-	// Collect local haves from all existing refs.
-	haves, err := r.localRefTips()
-	if err != nil {
-		return fmt.Errorf("fetch: collect local refs: %w", err)
-	}
-
 	// Fetch objects into store.
 	if len(wants) > 0 {
+		haves, err := r.localRefTips()
+		if err != nil {
+			return fmt.Errorf("fetch: collect local refs: %w", err)
+		}
 		written, err := remote.FetchIntoStore(ctx, client, r.Store, wants, haves)
 		if err != nil {
 			return fmt.Errorf("fetch: download objects: %w", err)
 		}
 		result.ObjectCount = written
+	}
+
+	if _, err := client.FetchMissingSidecars(ctx, r.VectorPackDir()); err != nil {
+		return fmt.Errorf("fetch: sync vector sidecars: %w", err)
 	}
 
 	// Update tracking refs.
