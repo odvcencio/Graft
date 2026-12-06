@@ -98,34 +98,34 @@ type SpawnTaskBinding struct {
 }
 
 type SpawnRecord struct {
-	ID               string                `json:"id"`
-	Name             string                `json:"name"`
-	LaunchMode       string                `json:"launch_mode,omitempty"`
-	BootstrapCoord   bool                  `json:"bootstrap_coord,omitempty"`
-	ParentAgentID    string                `json:"parent_agent_id,omitempty"`
-	ParentSpawnID    string                `json:"parent_spawn_id,omitempty"`
-	ParentProfile    string                `json:"parent_profile,omitempty"`
-	RepoRoot         string                `json:"repo_root,omitempty"`
-	Command          []string              `json:"command,omitempty"`
-	Selector         string                `json:"selector,omitempty"`
-	Backend          string                `json:"backend,omitempty"`
-	RequestedRuntime string                `json:"requested_runtime,omitempty"`
-	RequestedProfile RuntimeProfile        `json:"requested_profile,omitempty"`
-	EffectiveProfile RuntimeProfile        `json:"effective_profile,omitempty"`
-	Degradations     []string              `json:"degradations,omitempty"`
-	Task             *SpawnTaskBinding     `json:"task,omitempty"`
-	ActionInput      ActionPolicyInput     `json:"action_input,omitempty"`
-	ActionDecision   *ActionPolicyDecision `json:"action_decision,omitempty"`
-	SpawnInput       SpawnPolicyInput      `json:"spawn_input,omitempty"`
-	SpawnDecision    *SpawnPolicyDecision  `json:"spawn_decision,omitempty"`
-	Status           string                `json:"status"`
-	ChildAgentID     string                `json:"child_agent_id,omitempty"`
-	ChildAgentName   string                `json:"child_agent_name,omitempty"`
-	LastHeartbeatAt  time.Time             `json:"last_heartbeat_at,omitempty"`
-	FinishedAt       time.Time             `json:"finished_at,omitempty"`
-	PID              int                   `json:"pid,omitempty"`
-	ContainerRuntime string                `json:"container_runtime,omitempty"`
-	ContainerID      string                `json:"container_id,omitempty"`
+	ID                 string                `json:"id"`
+	Name               string                `json:"name"`
+	LaunchMode         string                `json:"launch_mode,omitempty"`
+	BootstrapCoord     bool                  `json:"bootstrap_coord,omitempty"`
+	ParentAgentID      string                `json:"parent_agent_id,omitempty"`
+	ParentSpawnID      string                `json:"parent_spawn_id,omitempty"`
+	ParentProfile      string                `json:"parent_profile,omitempty"`
+	RepoRoot           string                `json:"repo_root,omitempty"`
+	Command            []string              `json:"command,omitempty"`
+	Selector           string                `json:"selector,omitempty"`
+	Backend            string                `json:"backend,omitempty"`
+	RequestedRuntime   string                `json:"requested_runtime,omitempty"`
+	RequestedProfile   RuntimeProfile        `json:"requested_profile,omitempty"`
+	EffectiveProfile   RuntimeProfile        `json:"effective_profile,omitempty"`
+	Degradations       []string              `json:"degradations,omitempty"`
+	Task               *SpawnTaskBinding     `json:"task,omitempty"`
+	ActionInput        ActionPolicyInput     `json:"action_input,omitempty"`
+	ActionDecision     *ActionPolicyDecision `json:"action_decision,omitempty"`
+	SpawnInput         SpawnPolicyInput      `json:"spawn_input,omitempty"`
+	SpawnDecision      *SpawnPolicyDecision  `json:"spawn_decision,omitempty"`
+	Status             string                `json:"status"`
+	ChildAgentID       string                `json:"child_agent_id,omitempty"`
+	ChildAgentName     string                `json:"child_agent_name,omitempty"`
+	LastHeartbeatAt    time.Time             `json:"last_heartbeat_at,omitempty"`
+	FinishedAt         time.Time             `json:"finished_at,omitempty"`
+	PID                int                   `json:"pid,omitempty"`
+	ContainerRuntime   string                `json:"container_runtime,omitempty"`
+	ContainerID        string                `json:"container_id,omitempty"`
 	StdoutPath         string                `json:"stdout_path,omitempty"`
 	StderrPath         string                `json:"stderr_path,omitempty"`
 	SnapshotID         string                `json:"snapshot_id,omitempty"`

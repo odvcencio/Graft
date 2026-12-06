@@ -3,6 +3,9 @@
 /graft
 /graft.test
 *.test
+dist/
+go.work
+go.work.sum
 bench_out/
 bench_fixtures/
 

@@ -10,11 +10,11 @@ import (
 
 func TestConcurrentExtractRaceFree(t *testing.T) {
 	samples := map[string][]byte{
-		"a.go":   []byte("package main\n\nimport \"fmt\"\n\nfunc Alpha(x int) int { fmt.Println(x); return x + 1 }\n"),
-		"b.py":   []byte("import os\n\ndef beta(x):\n    return os.path.join('a', str(x))\n"),
-		"c.rs":   []byte("pub fn gamma(v: i32) -> i32 {\n    v * 2\n}\n"),
-		"d.ts":   []byte("export function delta(name: string): string {\n  return `hi ${name}`;\n}\n"),
-		"e.c":    []byte("#include <stdio.h>\nint epsilon(int n) { return n + 42; }\n"),
+		"a.go": []byte("package main\n\nimport \"fmt\"\n\nfunc Alpha(x int) int { fmt.Println(x); return x + 1 }\n"),
+		"b.py": []byte("import os\n\ndef beta(x):\n    return os.path.join('a', str(x))\n"),
+		"c.rs": []byte("pub fn gamma(v: i32) -> i32 {\n    v * 2\n}\n"),
+		"d.ts": []byte("export function delta(name: string): string {\n  return `hi ${name}`;\n}\n"),
+		"e.c":  []byte("#include <stdio.h>\nint epsilon(int n) { return n + 42; }\n"),
 	}
 
 	var wg sync.WaitGroup
