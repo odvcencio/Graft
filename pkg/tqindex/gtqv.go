@@ -368,9 +368,11 @@ func (idx *Index) Save() error {
 	// Read-only sidecar records (tracked in idx.sidecarOnly) are intentionally
 	// excluded so Save() never bloats vectors.gtqv with already-packed sidecars.
 	merged := make(map[object.Hash]*Record, len(idx.records))
+	diskByHash := make(map[object.Hash]*Record)
 	if onDisk, readErr := os.ReadFile(idx.path); readErr == nil {
-		if diskCodec, diskRecs, parseErr := UnmarshalGTQV(onDisk); parseErr == nil && diskCodec.Seed == idx.codec.Seed && diskCodec.Dim() == idx.codec.Dim() {
+		if diskCodec, diskRecs, parseErr := UnmarshalGTQV(onDisk); parseErr == nil && codecsCompatible(idx.codec, diskCodec) {
 			for _, r := range diskRecs {
+				diskByHash[r.ChunkHash] = r
 				merged[r.ChunkHash] = r
 			}
 		}
@@ -389,34 +391,48 @@ func (idx *Index) Save() error {
 		}
 	}
 
-	// Ensure every delta persisted into the primary file has its parent chain
-	// inside merged; promote any delta whose parent lives only in a sidecar to
-	// a self-contained keyframe so vectors.gtqv remains independently valid.
+	// Reconstruct deltas that lost their same-tier parent using the original
+	// lineage, before writing the merged primary file.
 	for h, r := range merged {
 		if !r.IsDelta {
 			continue
 		}
-		if _, hasParent := merged[r.ParentChunkHash]; hasParent {
+		if parent := merged[r.ParentChunkHash]; parent != nil && parent.Tier == r.Tier {
 			continue
 		}
-		vec, recErr := idx.reconstructLocked(h, 0)
-		if recErr != nil {
-			continue
+		var kf *Record
+		var err error
+		if diskByHash[h] != r {
+			kf, err = promoteDeltaFromMap(idx.codec, idx.records, r)
 		}
-		kf, encErr := idx.codec.EncodeKeyframe(ChunkInput{
-			ChunkHash:       r.ChunkHash,
-			ParentChunkHash: r.ParentChunkHash,
-			Path:            r.Path,
-			IdentityKey:     r.IdentityKey,
-			DeclKind:        r.DeclKind,
-			Signature:       r.Signature,
-		}, r.Tier, vec)
-		if encErr != nil {
-			continue
+		if kf == nil {
+			kf, err = promoteDeltaFromMap(idx.codec, diskByHash, r)
 		}
-		kf.SemanticDrift = r.SemanticDrift
-		kf.CosineSim = r.CosineSim
+		if err != nil {
+			return fmt.Errorf("tqindex: save delta %s: %w", h, err)
+		}
 		merged[h] = kf
+	}
+
+	// Keep read-only sidecar records searchable after installing merged primary
+	// records. A newly merged primary parent can also change a sidecar's lineage.
+	nextRecords := make(map[object.Hash]*Record, len(merged)+len(idx.sidecarOnly))
+	for h, r := range merged {
+		nextRecords[h] = r
+	}
+	for h := range idx.sidecarOnly {
+		r := idx.records[h]
+		if r == nil || merged[h] != nil {
+			continue
+		}
+		if parent := merged[r.ParentChunkHash]; r.IsDelta && parent != nil && parent.Tier != r.Tier {
+			kf, err := promoteDeltaFromMap(idx.codec, idx.records, r)
+			if err != nil {
+				return fmt.Errorf("tqindex: retain sidecar delta %s: %w", h, err)
+			}
+			r = kf
+		}
+		nextRecords[h] = r
 	}
 
 	recs := make([]*Record, 0, len(merged))
@@ -456,17 +472,8 @@ func (idx *Index) Save() error {
 		_ = dirF.Close()
 	}
 
-	// Preserve read-only sidecar records in memory so subsequent searches on
-	// this Index continue to see both primary and packed sidecar vectors.
-	nextRecords := make(map[object.Hash]*Record, len(merged)+len(idx.sidecarOnly))
-	for h, r := range merged {
-		nextRecords[h] = r
-		delete(idx.sidecarOnly, h)
-	}
 	for h := range idx.sidecarOnly {
-		if r, ok := idx.records[h]; ok {
-			nextRecords[h] = r
-		} else {
+		if merged[h] != nil || nextRecords[h] == nil {
 			delete(idx.sidecarOnly, h)
 		}
 	}
@@ -1011,7 +1018,7 @@ func UnmarshalGTQV(raw []byte) (*Codec, []*Record, error) {
 		return nil, nil, fmt.Errorf("gtqv: %d unexpected trailing bytes", len(body)-off)
 	}
 
-	// Validate delta parent existence and acyclicity (depth <= 64).
+	// Validate delta parent existence, matching tiers, and acyclicity (depth <= 64).
 	for _, r := range recs {
 		if !r.IsDelta {
 			continue
@@ -1024,6 +1031,9 @@ func UnmarshalGTQV(raw []byte) (*Codec, []*Record, error) {
 			parent, ok := byHash[cur.ParentChunkHash]
 			if !ok {
 				return nil, nil, fmt.Errorf("gtqv: delta record %s references missing parent %s", cur.ChunkHash, cur.ParentChunkHash)
+			}
+			if parent.Tier != cur.Tier {
+				return nil, nil, fmt.Errorf("gtqv: delta record %s tier %d differs from parent %s tier %d", cur.ChunkHash, cur.Tier, parent.ChunkHash, parent.Tier)
 			}
 			cur = parent
 		}

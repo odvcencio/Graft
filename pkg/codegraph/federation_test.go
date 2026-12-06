@@ -411,3 +411,37 @@ func ValidateJWTSignature(token string, secret []byte) bool {
 		t.Fatalf("expected empty query error, got %v", err)
 	}
 }
+
+func TestFederatedSemanticSearch_PackSidecarOnly(t *testing.T) {
+	ctx := context.Background()
+	r, err := repo.Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	packIndex := tqindex.NewIndex(filepath.Join(r.VectorPackDir(), "pack-auth.gtqv"), tqindex.DefaultCodec())
+	chunk := tqindex.ChunkInput{
+		ChunkHash:   object.Hash(strings.Repeat("a", 64)),
+		Path:        "auth/token.go",
+		IdentityKey: "decl:function::VerifyAccessToken:0",
+		DeclKind:    "function",
+		Signature:   "func VerifyAccessToken(token string) bool",
+		Body:        "func VerifyAccessToken(token string) bool { return validateJWTSignature(token) }",
+	}
+	if _, _, err := packIndex.UpsertChunk(ctx, chunk, tqindex.NewStructuralEmbedder()); err != nil {
+		t.Fatal(err)
+	}
+	if err := packIndex.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(r.VectorsIndexPath()); !os.IsNotExist(err) {
+		t.Fatalf("primary index must be absent, stat error: %v", err)
+	}
+
+	hits, err := SearchFederatedSemantic(ctx, map[string]string{"auth": r.RootDir}, "verify access token", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].Repo != "auth" || hits[0].ChunkHash != chunk.ChunkHash || hits[0].Path != chunk.Path {
+		t.Fatalf("sidecar-only search hits = %+v, want auth/%s (%s)", hits, chunk.Path, chunk.ChunkHash)
+	}
+}

@@ -38,8 +38,10 @@ func (idx *Index) SidecarLen() int {
 	return len(idx.sidecarOnly)
 }
 
-// discoverPackSidecars returns sorted full paths of all non-hidden *.gtqv files
-// in packDir. Missing packDir returns (nil, nil).
+const maxPackSidecarBytes = 512 << 20
+
+// discoverPackSidecars returns sorted paths of non-hidden regular *.gtqv files.
+// Missing packDir returns (nil, nil).
 func discoverPackSidecars(packDir string) ([]string, error) {
 	if strings.TrimSpace(packDir) == "" {
 		return nil, nil
@@ -51,22 +53,26 @@ func discoverPackSidecars(packDir string) ([]string, error) {
 		}
 		return nil, fmt.Errorf("tqindex: read pack dir %s: %w", packDir, err)
 	}
-	names := make([]string, 0, len(entries))
+	paths := make([]string, 0, len(entries))
 	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
 		name := e.Name()
 		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".gtqv") {
 			continue
 		}
-		names = append(names, name)
+		path := filepath.Join(packDir, name)
+		info, err := os.Lstat(path)
+		if err != nil {
+			return nil, fmt.Errorf("tqindex: stat sidecar %s: %w", path, err)
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if info.Size() > maxPackSidecarBytes {
+			return nil, fmt.Errorf("tqindex: sidecar %s exceeds %d bytes (%d bytes)", path, maxPackSidecarBytes, info.Size())
+		}
+		paths = append(paths, path)
 	}
-	sort.Strings(names)
-	paths := make([]string, 0, len(names))
-	for _, name := range names {
-		paths = append(paths, filepath.Join(packDir, name))
-	}
+	// os.ReadDir returned entries in filename order.
 	return paths, nil
 }
 
@@ -93,26 +99,119 @@ func codecsCompatible(a, b *Codec) bool {
 	return true
 }
 
-// reconstructFromMap resolves a record's float32 vector using only records from
-// a single validated sidecar map (needed when promoting a sidecar delta whose
-// parent was overridden by a different-tier record in the primary index).
+// reconstructFromMap resolves a vector using one source's delta lineage.
 func reconstructFromMap(codec *Codec, byHash map[object.Hash]*Record, h object.Hash, depth int) ([]float32, error) {
 	if depth > 64 {
-		return nil, fmt.Errorf("tqindex: sidecar delta depth > 64 for %s", h)
+		return nil, fmt.Errorf("tqindex: delta depth > 64 for %s", h)
 	}
 	rec, ok := byHash[h]
 	if !ok {
-		return nil, fmt.Errorf("tqindex: sidecar record %s missing", h)
+		return nil, fmt.Errorf("tqindex: record %s missing", h)
 	}
-	var parentVec []float32
-	if rec.IsDelta {
-		var err error
-		parentVec, err = reconstructFromMap(codec, byHash, rec.ParentChunkHash, depth+1)
-		if err != nil {
-			return nil, err
-		}
+	if !rec.IsDelta {
+		return codec.ReconstructFloat32(rec, nil)
+	}
+	return reconstructDeltaFromMap(codec, byHash, rec, depth)
+}
+
+func reconstructDeltaFromMap(codec *Codec, byHash map[object.Hash]*Record, rec *Record, depth int) ([]float32, error) {
+	parent := byHash[rec.ParentChunkHash]
+	if parent == nil || parent.Tier != rec.Tier {
+		return nil, fmt.Errorf("tqindex: delta %s has no parent %s at tier %d", rec.ChunkHash, rec.ParentChunkHash, rec.Tier)
+	}
+	parentVec, err := reconstructFromMap(codec, byHash, rec.ParentChunkHash, depth+1)
+	if err != nil {
+		return nil, err
 	}
 	return codec.ReconstructFloat32(rec, parentVec)
+}
+
+func promoteDeltaFromMap(codec *Codec, byHash map[object.Hash]*Record, rec *Record) (*Record, error) {
+	vec, err := reconstructDeltaFromMap(codec, byHash, rec, 0)
+	if err != nil {
+		return nil, err
+	}
+	kf, err := codec.EncodeKeyframe(ChunkInput{
+		ChunkHash:       rec.ChunkHash,
+		ParentChunkHash: rec.ParentChunkHash,
+		Path:            rec.Path,
+		IdentityKey:     rec.IdentityKey,
+		DeclKind:        rec.DeclKind,
+		Signature:       rec.Signature,
+	}, rec.Tier, vec)
+	if err != nil {
+		return nil, err
+	}
+	kf.SemanticDrift = rec.SemanticDrift
+	kf.CosineSim = rec.CosineSim
+	return kf, nil
+}
+
+// mergeSidecarRecords prefers primary records, then higher tiers, then the
+// first-loaded record on a tie. A nil sidecarOnly map means all records are sidecars.
+func mergeSidecarRecords(codec *Codec, merged map[object.Hash]*Record, recs []*Record, sidecarOnly map[object.Hash]bool) error {
+	source := make(map[object.Hash]*Record, len(recs))
+	updates := make(map[object.Hash]*Record, len(recs))
+	hasUpgrade := false
+	for _, r := range recs {
+		h := r.ChunkHash
+		source[h] = r
+		if existing := merged[h]; existing != nil {
+			if existing.Tier >= r.Tier || sidecarOnly != nil && !sidecarOnly[h] {
+				continue
+			}
+			hasUpgrade = true
+		}
+		if existing := updates[h]; existing == nil || existing.Tier < r.Tier {
+			updates[h] = r
+		}
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+
+	if hasUpgrade {
+		// Reconstruct already-loaded children before changing their parents.
+		for h, r := range merged {
+			if !r.IsDelta || updates[h] != nil {
+				continue
+			}
+			parent := updates[r.ParentChunkHash]
+			if parent == nil || parent.Tier == r.Tier {
+				continue
+			}
+			kf, err := promoteDeltaFromMap(codec, merged, r)
+			if err != nil {
+				return err
+			}
+			updates[h] = kf
+		}
+	}
+	// Reconstruct incoming children from their own sidecar if they lose their parent.
+	for h, r := range updates {
+		if !r.IsDelta {
+			continue
+		}
+		parent := updates[r.ParentChunkHash]
+		if parent == nil {
+			parent = merged[r.ParentChunkHash]
+		}
+		if parent != nil && parent.Tier == r.Tier {
+			continue
+		}
+		kf, err := promoteDeltaFromMap(codec, source, r)
+		if err != nil {
+			return err
+		}
+		updates[h] = kf
+	}
+	for h, r := range updates {
+		merged[h] = r
+		if sidecarOnly != nil {
+			sidecarOnly[h] = true
+		}
+	}
+	return nil
 }
 
 // VerifySidecars validates every *.gtqv pack sidecar in packDir in deterministic
@@ -188,38 +287,8 @@ func LoadPackSidecars(packDir string) (*Codec, []*Record, []SidecarStatus, error
 			)
 		}
 
-		byHash := make(map[object.Hash]*Record, len(recs))
-		for _, r := range recs {
-			byHash[r.ChunkHash] = r
-		}
-
-		for _, r := range recs {
-			existing, exists := merged[r.ChunkHash]
-			if exists && existing.Tier >= r.Tier {
-				continue
-			}
-			// If r is a delta whose parent in merged has a different tier, promote
-			// r to a standalone keyframe using its own sidecar lineage.
-			recToStore := cloneRecord(r)
-			if recToStore.IsDelta {
-				if pRec, ok := merged[recToStore.ParentChunkHash]; ok && pRec.Tier != recToStore.Tier {
-					if vec, recErr := reconstructFromMap(scCodec, byHash, recToStore.ChunkHash, 0); recErr == nil {
-						if kf, encErr := scCodec.EncodeKeyframe(ChunkInput{
-							ChunkHash:       recToStore.ChunkHash,
-							ParentChunkHash: recToStore.ParentChunkHash,
-							Path:            recToStore.Path,
-							IdentityKey:     recToStore.IdentityKey,
-							DeclKind:        recToStore.DeclKind,
-							Signature:       recToStore.Signature,
-						}, recToStore.Tier, vec); encErr == nil {
-							kf.SemanticDrift = recToStore.SemanticDrift
-							kf.CosineSim = recToStore.CosineSim
-							recToStore = kf
-						}
-					}
-				}
-			}
-			merged[recToStore.ChunkHash] = recToStore
+		if err := mergeSidecarRecords(canonicalCodec, merged, recs, nil); err != nil {
+			return nil, nil, statuses, fmt.Errorf("tqindex: merge sidecar %s: %w", p, err)
 		}
 
 		statuses = append(statuses, SidecarStatus{
@@ -307,49 +376,8 @@ func OpenWithSidecars(vectorsPath, packDir string) (*Index, error) {
 			)
 		}
 
-		byHash := make(map[object.Hash]*Record, len(recs))
-		for _, r := range recs {
-			byHash[r.ChunkHash] = r
-		}
-
-		for _, r := range recs {
-			if existing, exists := idx.records[r.ChunkHash]; exists {
-				// Primary records always win over sidecars.
-				if !idx.sidecarOnly[r.ChunkHash] {
-					continue
-				}
-				// Between two sidecars, prefer higher tier; keep first-loaded on tie.
-				if existing.Tier >= r.Tier {
-					continue
-				}
-			}
-
-			recToStore := cloneRecord(r)
-			// If a sidecar delta references a parent that was overridden by a
-			// different-tier record (e.g., primary upgraded parent to Tier 1),
-			// promote this read-only sidecar delta to a standalone keyframe
-			// reconstructed from its own sidecar lineage.
-			if recToStore.IsDelta {
-				if pRec, ok := idx.records[recToStore.ParentChunkHash]; ok && pRec.Tier != recToStore.Tier {
-					if vec, recErr := reconstructFromMap(scCodec, byHash, recToStore.ChunkHash, 0); recErr == nil {
-						if kf, encErr := scCodec.EncodeKeyframe(ChunkInput{
-							ChunkHash:       recToStore.ChunkHash,
-							ParentChunkHash: recToStore.ParentChunkHash,
-							Path:            recToStore.Path,
-							IdentityKey:     recToStore.IdentityKey,
-							DeclKind:        recToStore.DeclKind,
-							Signature:       recToStore.Signature,
-						}, recToStore.Tier, vec); encErr == nil {
-							kf.SemanticDrift = recToStore.SemanticDrift
-							kf.CosineSim = recToStore.CosineSim
-							recToStore = kf
-						}
-					}
-				}
-			}
-
-			idx.records[recToStore.ChunkHash] = recToStore
-			idx.sidecarOnly[recToStore.ChunkHash] = true
+		if err := mergeSidecarRecords(idx.codec, idx.records, recs, idx.sidecarOnly); err != nil {
+			return nil, fmt.Errorf("tqindex: merge sidecar %s: %w", sp, err)
 		}
 	}
 

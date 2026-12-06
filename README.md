@@ -13,7 +13,7 @@ That structural recording point is what makes the rest of graft possible. Once c
 Graft separates pure version control from multi-agent coordination with a CI-enforced zero-import boundary:
 
 - **Layer 1 — Chunk-Native VCS & TurboQuant**: Pure structural VCS powered by `gotreesitter` (206 languages), Repository Format v2 (`GCBI` deduplicated chunk store, `GIDX v2` binary staging index, 8-byte copy+insert pack deltas), whole-tree cross-file move+edit merging (`Repo.MergeTrees`), federated `pkg/codegraph` cross-repo intelligence, zero-worktree virtual chunk slices, and `pkg/tqindex` (`GTQV v1` binary TurboQuant vector indexes for `graft grep --semantic`, `graft log --semantic-drift`, and `graft vectors`).
-- **Layer 2 — Multi-Agent Coordination & Governed Runtime**: Contention-free per-agent sharded feeds (`refs/coord/feeds/<agent-id>`) with `ObservedTips` vector clocks, 3D orthogonal leases (`body_edit`, `signature_edit`, `editing`, `watching`) with ~148B `IntentTQ` semantic collision radar and Arbiter enforcement, Graph+TQ codebase decomposition (`graft coord decompose --create-plan`), `coordd` pairwise `SpeculativeMergeMatrix`, fail-closed `host-bwrap` overlay sandboxes, and live MCP push notifications (`graft mcp --watch`).
+- **Layer 2 — Multi-Agent Coordination & Governed Runtime**: Contention-free per-agent sharded feeds (`refs/coord/feeds/<agent-id>`) with `ObservedTips` vector clocks, 3D orthogonal leases (`body_edit`, `signature_edit`, `editing`, `watching`) with ~148B `IntentTQ` semantic collision radar and Arbiter enforcement, Graph+TQ codebase decomposition (`graft coord decompose --create-plan`), `coordd` pairwise `SpeculativeMergeMatrix`, fail-closed `host-bwrap` overlay sandboxes, and live MCP push notifications (`graft mcp serve --watch`).
 
 ## Agent Skill
 
@@ -256,7 +256,7 @@ graft coordd spawn ...                Authorize or launch governed child workstr
 graft coordd spawn-trace --id <id> --json --redact  Export support-safe policy traces
 graft coordd guard doctor [--json] [--profile <profile>]  Check sandbox backend health
 graft workspace ...                   Register repos and run federated search/impact (`search`, `impact`)
-graft mcp [--watch] ...               Expose graft as an MCP server with live push notifications
+graft mcp serve [--watch] ...         Expose graft as an MCP server with live push notifications
 ```
 
 ### Exit Codes

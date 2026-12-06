@@ -196,6 +196,7 @@ type mcpLiveController struct {
 	daemon        *coordd.Daemon
 	matrix        *coordd.SpeculativeMergeMatrix
 	watcher       *mcpLiveWatcher
+	closed        bool
 	defaultPollMs int
 }
 
@@ -277,30 +278,48 @@ func (c *mcpLiveController) attachedMatrix() *coordd.SpeculativeMergeMatrix {
 }
 
 func (s *mcpServer) ensureLiveController() *mcpLiveController {
-	if s.live == nil {
+	s.liveOnce.Do(func() {
 		s.live = newMCPLiveController(s)
-	}
+	})
 	return s.live
 }
 
+func (c *mcpLiveController) replaceWatcher(next *mcpLiveWatcher, closing bool) bool {
+	c.mu.Lock()
+	if closing {
+		c.closed = true
+	}
+	if c.closed && next != nil {
+		c.mu.Unlock()
+		next.Stop()
+		return false
+	}
+	previous := c.watcher
+	c.watcher = next
+	if previous != nil {
+		previous.cancelPolling()
+	}
+	c.mu.Unlock()
+
+	// The polling loop can acquire c.mu while reading the matrix snapshot.
+	if previous != nil {
+		previous.wg.Wait()
+	}
+	return true
+}
+
 func (s *mcpServer) stopLiveWatcher() {
-	if s == nil || s.live == nil {
+	if s == nil {
 		return
 	}
-	s.live.mu.Lock()
-	w := s.live.watcher
-	s.live.watcher = nil
-	s.live.mu.Unlock()
-	if w != nil {
-		w.Stop()
-	}
+	s.ensureLiveController().replaceWatcher(nil, true)
 }
 
 func (s *mcpServer) configureLiveSubscription(enable bool, pollInterval time.Duration, topics []string) (JSONMCPSubscribeOutput, error) {
 	ctrl := s.ensureLiveController()
 
 	if !enable {
-		s.stopLiveWatcher()
+		ctrl.replaceWatcher(nil, false)
 		return JSONMCPSubscribeOutput{
 			SchemaVersion:  JSONSchemaVersion,
 			Subscribed:     false,
@@ -331,12 +350,8 @@ func (s *mcpServer) configureLiveSubscription(enable bool, pollInterval time.Dur
 		pollInterval = mcpMaxWatchPollInterval
 	}
 
-	repoDir := ctrl.resolveRepoDir()
-	// Stop any previous watcher before starting the replacement so no goroutines leak.
-	s.stopLiveWatcher()
-
 	watcher := newMCPLiveWatcher(mcpLiveWatcherOptions{
-		RepoDir:      repoDir,
+		RepoDir:      ctrl.resolveRepoDir(),
 		PollInterval: pollInterval,
 		Topics:       normalizedTopics,
 		Notify:       s.sendNotification,
@@ -344,10 +359,9 @@ func (s *mcpServer) configureLiveSubscription(enable bool, pollInterval time.Dur
 		SnapshotFn:   ctrl.liveMatrixSnapshot,
 	})
 	watcher.Start(context.Background())
-
-	ctrl.mu.Lock()
-	ctrl.watcher = watcher
-	ctrl.mu.Unlock()
+	if !ctrl.replaceWatcher(watcher, false) {
+		return JSONMCPSubscribeOutput{}, fmt.Errorf("live subscription is closed")
+	}
 
 	return JSONMCPSubscribeOutput{
 		SchemaVersion:  JSONSchemaVersion,
@@ -392,11 +406,10 @@ type mcpLiveWatcher struct {
 	logf         func(string, ...any)
 	snapshotFn   func() (coordd.MatrixSnapshot, bool)
 
-	mu            sync.Mutex
-	cancel        context.CancelFunc
-	wg            sync.WaitGroup
+	mu           sync.Mutex
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
 	started      bool
-	stopped      bool
 	lastFeedTips map[string]object.Hash
 	lastPairSigs map[string]string
 }
@@ -459,7 +472,6 @@ func (w *mcpLiveWatcher) Start(parent context.Context) {
 	ctx, cancel := context.WithCancel(parent)
 	w.cancel = cancel
 	w.started = true
-	w.stopped = false
 
 	// Capture baseline synchronously before returning so any write performed
 	// after Start() returns is deterministically detected on the next poll.
@@ -473,19 +485,16 @@ func (w *mcpLiveWatcher) Start(parent context.Context) {
 
 // Stop cancels the watcher context and blocks until the polling goroutine exits.
 func (w *mcpLiveWatcher) Stop() {
-	w.mu.Lock()
-	if !w.started || w.stopped {
-		w.mu.Unlock()
-		return
-	}
-	cancel := w.cancel
-	w.stopped = true
-	w.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
+	w.cancelPolling()
 	w.wg.Wait()
+}
+
+func (w *mcpLiveWatcher) cancelPolling() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.cancel != nil {
+		w.cancel()
+	}
 }
 
 func (w *mcpLiveWatcher) captureBaselineLocked() {
@@ -823,6 +832,9 @@ func scanFeedTips(r *repo.Repo) map[string]object.Hash {
 		if strings.HasPrefix(rel, "_epoch/") {
 			return nil
 		}
+		if info, err := d.Info(); err != nil || !info.Mode().IsRegular() || info.Size() > 256 {
+			return nil
+		}
 		data, err := os.ReadFile(current)
 		if err != nil {
 			return nil
@@ -931,8 +943,17 @@ func (s *mcpServer) mcpToolCoordSubscribe(args map[string]any) (any, error) {
 	return s.configureLiveSubscription(enable, pollInterval, topics)
 }
 
+func openMCPCoorddRuntime(ctrl *mcpLiveController) (*repo.Repo, *coord.Coordinator, error) {
+	if ctrl == nil {
+		return openCoorddRuntime()
+	}
+	return openCoorddRuntimeWithRepoOpener(func(string) (*repo.Repo, error) {
+		return openRepo(ctrl.resolveRepoDir())
+	})
+}
+
 func mcpToolCoorddSpeculativeStatus(ctrl *mcpLiveController, args map[string]any) (any, error) {
-	r, _, err := openCoorddRuntime()
+	r, _, err := openMCPCoorddRuntime(ctrl)
 	if err != nil {
 		return nil, err
 	}
@@ -980,12 +1001,20 @@ func mcpToolCoorddSyncOverlayDraft(ctrl *mcpLiveController, args map[string]any)
 		return nil, err
 	}
 
-	r, c, err := openCoorddRuntime()
+	var overlayID string
+	if raw, provided := args["overlay_id"]; provided {
+		id, _ := raw.(string)
+		overlayID = strings.TrimSpace(id)
+		if overlayID == "" || overlayID == "." || strings.ContainsAny(overlayID, "/\\\x00") || strings.Contains(overlayID, "..") {
+			return nil, fmt.Errorf("invalid overlay_id %q", overlayID)
+		}
+	}
+
+	r, c, err := openMCPCoorddRuntime(ctrl)
 	if err != nil {
 		return nil, err
 	}
 
-	overlayID := strings.TrimSpace(mcpArgString(args, "overlay_id"))
 	sandboxRoot := strings.TrimSpace(mcpArgString(args, "sandbox_root"))
 	leasedPaths := mcpArgStringSlice(args, "leased_paths")
 
@@ -1081,8 +1110,8 @@ func resolveOverlaySandboxForSync(
 		if sb == nil {
 			return nil, "", fmt.Errorf("spawn record %q does not have an overlay sandbox", overlayID)
 		}
-		if _, err := os.Stat(sb.UpperDir); err != nil {
-			return nil, "", fmt.Errorf("overlay sandbox upper dir unavailable for %q: %w", overlayID, err)
+		if err := validateResolvedOverlaySandbox(r.RootDir, sb); err != nil {
+			return nil, "", fmt.Errorf("validate overlay sandbox for %q: %w", overlayID, err)
 		}
 		return sb, rec.ID, nil
 	}
@@ -1095,46 +1124,44 @@ func resolveOverlaySandboxForSync(
 		if err != nil {
 			return nil, "", fmt.Errorf("resolve sandbox_root %q: %w", sandboxRoot, err)
 		}
-		if err := validateSandboxRootNotOverlappingRepo(r.RootDir, absRoot); err != nil {
-			return nil, "", err
-		}
 		for i := range records {
 			rec := &records[i]
 			if strings.TrimSpace(rec.OverlaySandboxPath) != "" && filepath.Clean(rec.OverlaySandboxPath) == absRoot {
 				if sb := rec.OverlaySandbox(); sb != nil {
-					if _, err := os.Stat(sb.UpperDir); err != nil {
-						return nil, "", fmt.Errorf("overlay sandbox upper dir unavailable at %s: %w", sb.UpperDir, err)
+					if err := validateResolvedOverlaySandbox(r.RootDir, sb); err != nil {
+						return nil, "", err
 					}
 					return sb, rec.ID, nil
 				}
 			}
 		}
 
-		upperDir := filepath.Join(absRoot, "upper")
-		info, err := os.Stat(upperDir)
-		if err != nil || !info.IsDir() {
-			return nil, "", fmt.Errorf("sandbox_root %q does not contain an upper/ directory", sandboxRoot)
-		}
-
-		resolvedLeased, err := resolveLeasedPathsForAdHocSandbox(upperDir, leasedPaths)
-		if err != nil {
-			return nil, "", err
-		}
-		return &coordd.PreparedOverlaySandbox{
+		sb := &coordd.PreparedOverlaySandbox{
 			AgentID:     agentID,
 			Mode:        coordd.OverlayModePortable,
 			BaseRootDir: r.RootDir,
 			StateRoot:   filepath.Dir(absRoot),
 			AgentDir:    absRoot,
-			UpperDir:    upperDir,
+			UpperDir:    filepath.Join(absRoot, "upper"),
 			WorkDir:     filepath.Join(absRoot, "work"),
 			MergedDir:   filepath.Join(absRoot, "merged"),
-			LeasedPaths: resolvedLeased,
-		}, "", nil
+			LeasedPaths: leasedPaths,
+		}
+		if err := validateResolvedOverlaySandbox(r.RootDir, sb); err != nil {
+			return nil, "", err
+		}
+		if len(sb.LeasedPaths) == 0 {
+			sb.LeasedPaths, err = resolveLeasedPathsForAdHocSandbox(sb.UpperDir, nil)
+			if err != nil {
+				return nil, "", err
+			}
+		}
+		return sb, "", nil
 	}
 
 	// 3. Auto-discover from active spawn records matching agent_id.
-	var fallbackMatch *coordd.SpawnRecord
+	var fallback *coordd.PreparedOverlaySandbox
+	var fallbackID string
 	for i := range records {
 		rec := &records[i]
 		sb := rec.OverlaySandbox()
@@ -1148,21 +1175,45 @@ func resolveOverlaySandboxForSync(
 		if !matches {
 			continue
 		}
-		if _, err := os.Stat(sb.UpperDir); err != nil {
+		if err := validateResolvedOverlaySandbox(r.RootDir, sb); err != nil {
 			continue
 		}
 		if !isTerminalSpawnStatus(rec.Status) {
 			return sb, rec.ID, nil
 		}
-		if fallbackMatch == nil {
-			fallbackMatch = rec
+		if fallback == nil {
+			fallback, fallbackID = sb, rec.ID
 		}
 	}
-	if fallbackMatch != nil {
-		return fallbackMatch.OverlaySandbox(), fallbackMatch.ID, nil
+	if fallback != nil {
+		return fallback, fallbackID, nil
 	}
 
 	return nil, "", fmt.Errorf("no overlay sandbox found for agent %q (provide overlay_id or sandbox_root)", agentID)
+}
+
+func validateResolvedOverlaySandbox(repoRoot string, sb *coordd.PreparedOverlaySandbox) error {
+	if err := validateSandboxRootNotOverlappingRepo(repoRoot, sb.AgentDir); err != nil {
+		return err
+	}
+	info, err := os.Lstat(sb.UpperDir)
+	if err != nil {
+		return fmt.Errorf("overlay sandbox upper dir unavailable at %q: %w", sb.UpperDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("overlay sandbox upper dir %q must be a non-symlink directory", sb.UpperDir)
+	}
+	if err := validateSandboxRootNotOverlappingRepo(repoRoot, sb.UpperDir); err != nil {
+		return err
+	}
+	if len(sb.LeasedPaths) > 0 {
+		leasedPaths, err := resolveLeasedPathsForAdHocSandbox(sb.UpperDir, sb.LeasedPaths)
+		if err != nil {
+			return err
+		}
+		sb.LeasedPaths = leasedPaths
+	}
+	return nil
 }
 
 func validateSandboxRootNotOverlappingRepo(repoRoot, sandboxRoot string) error {
@@ -1170,15 +1221,23 @@ func validateSandboxRootNotOverlappingRepo(repoRoot, sandboxRoot string) error {
 	if err != nil {
 		return fmt.Errorf("resolve repo root: %w", err)
 	}
-	if mcpPathsOverlap(absRepo, sandboxRoot) {
+	absSandbox, err := filepath.Abs(filepath.Clean(sandboxRoot))
+	if err != nil {
+		return fmt.Errorf("resolve sandbox_root %q: %w", sandboxRoot, err)
+	}
+	if mcpPathsOverlap(absRepo, absSandbox) {
 		return fmt.Errorf("sandbox_root %q must not overlap repository root %q", sandboxRoot, absRepo)
 	}
-	if realRepo, err := filepath.EvalSymlinks(absRepo); err == nil {
-		if realSandbox, err := filepath.EvalSymlinks(sandboxRoot); err == nil {
-			if mcpPathsOverlap(realRepo, realSandbox) {
-				return fmt.Errorf("sandbox_root %q resolves inside repository root %q", sandboxRoot, absRepo)
-			}
-		}
+	realRepo, err := filepath.EvalSymlinks(absRepo)
+	if err != nil {
+		return fmt.Errorf("resolve repository root %q symlinks: %w", repoRoot, err)
+	}
+	realSandbox, err := filepath.EvalSymlinks(absSandbox)
+	if err != nil {
+		return fmt.Errorf("resolve sandbox_root %q symlinks: %w", sandboxRoot, err)
+	}
+	if mcpPathsOverlap(realRepo, realSandbox) {
+		return fmt.Errorf("sandbox_root %q resolves to a path that overlaps repository root %q", sandboxRoot, absRepo)
 	}
 	return nil
 }
@@ -1266,7 +1325,7 @@ func refreshActiveOverlaysIntoMatrix(r *repo.Repo, m *coordd.SpeculativeMergeMat
 		if sb == nil {
 			continue
 		}
-		if _, err := os.Stat(sb.UpperDir); err != nil {
+		if err := validateResolvedOverlaySandbox(r.RootDir, sb); err != nil {
 			continue
 		}
 		agentID := strings.TrimSpace(rec.ChildAgentID)

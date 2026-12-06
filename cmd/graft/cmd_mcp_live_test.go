@@ -287,6 +287,142 @@ func initLiveTestRepo(t *testing.T, files map[string]string) (*repo.Repo, string
 
 // --- Tests ---
 
+func TestMCPReadFramedMessageLimits(t *testing.T) {
+	const shortHeader = "X-Test: a\r\n"
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"content_length", fmt.Sprintf("Content-Length: %d\r\n\r\n", mcpMaxFrameBytes+1), "Content-Length"},
+		{"header_line", "X-Test: " + strings.Repeat("a", mcpMaxHeaderBytes), "MCP headers"},
+		{"header_total", strings.Repeat(shortHeader, mcpMaxHeaderBytes/len(shortHeader)+1) + "Content-Length: 0\r\n\r\n", "MCP headers"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, err := mcpReadFramedMessage(bufio.NewReader(strings.NewReader(tc.input)))
+			if payload != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("payload length = %d, error = %v, want %q error", len(payload), err, tc.want)
+			}
+		})
+	}
+
+	// A header can span several reader buffers and still fit the protocol limit.
+	input := "X-Test: " + strings.Repeat("a", 8192) + "\r\nContent-Length: 2\r\n\r\n{}"
+	payload, err := mcpReadFramedMessage(bufio.NewReader(strings.NewReader(input)))
+	if err != nil || string(payload) != "{}" {
+		t.Fatalf("payload = %q, error = %v, want {}", payload, err)
+	}
+}
+
+func TestMCPLive_RejectInvalidOverlayID(t *testing.T) {
+	graftDir := t.TempDir()
+	for _, id := range []string{"", ".", "..", "a/b", `a\b`, "a\x00b", "a..b"} {
+		_, err := mcpToolCoorddSyncOverlayDraft(nil, map[string]any{"agent_id": "agent", "overlay_id": id})
+		if err == nil || !strings.Contains(err.Error(), "invalid overlay_id") {
+			t.Errorf("sync with overlay_id %q returned %v, want invalid overlay_id", id, err)
+		}
+		_, err = coordd.LoadSpawnRecord(graftDir, id)
+		if err == nil || !strings.Contains(err.Error(), "invalid spawn record ID") {
+			t.Errorf("LoadSpawnRecord with ID %q returned %v, want invalid ID", id, err)
+		}
+	}
+}
+
+func TestMCPLive_RejectSymlinkedOverlayUpper(t *testing.T) {
+	r, _ := initLiveTestRepo(t, nil)
+	agentDir := t.TempDir()
+	upperDir := filepath.Join(agentDir, "upper")
+	if err := os.Symlink(t.TempDir(), upperDir); err != nil {
+		t.Fatal(err)
+	}
+	const agentID, overlayID = "test-agent", "test-overlay"
+	if _, _, err := resolveOverlaySandboxForSync(r, agentID, "", agentDir, nil); err == nil || !strings.Contains(err.Error(), "non-symlink directory") {
+		t.Fatalf("ad-hoc sandbox resolution returned %v, want symlink rejection", err)
+	}
+	if err := coordd.SaveSpawnRecord(r.GraftDir, &coordd.SpawnRecord{
+		ID: overlayID, ChildAgentID: agentID, OverlaySandboxPath: agentDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		overlayID   string
+		sandboxRoot string
+		want        string
+	}{
+		{"record_id", overlayID, "", "non-symlink directory"},
+		{"record_root", "", agentDir, "non-symlink directory"},
+		{"auto_discovery", "", "", "no overlay sandbox found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := resolveOverlaySandboxForSync(r, agentID, tc.overlayID, tc.sandboxRoot, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("sandbox resolution returned %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestMCPLive_ScanFeedTipsSkipsNonRegularAndOversizedFiles(t *testing.T) {
+	r, _ := initLiveTestRepo(t, nil)
+	feedsDir := filepath.Join(r.GraftDir, "refs", "coord", "feeds")
+	if err := os.MkdirAll(feedsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hash := strings.Repeat("a", 64)
+	regular := filepath.Join(feedsDir, "regular")
+	if err := os.WriteFile(regular, []byte(hash+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(regular, filepath.Join(feedsDir, "symlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(feedsDir, "oversized"), []byte(hash+strings.Repeat(" ", 257)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tips := scanFeedTips(r)
+	if len(tips) != 1 || string(tips["refs/coord/feeds/regular"]) != hash {
+		t.Fatalf("feed tips = %v, want only the regular file", tips)
+	}
+}
+
+func TestMCPLive_ConcurrentSubscribeAndShutdown(t *testing.T) {
+	_, dir := initLiveTestRepo(t, nil)
+	srv := newMCPServer(strings.NewReader(""), io.Discard, io.Discard)
+	ctrl := srv.ensureLiveController()
+	ctrl.setRepoDir(dir)
+	topics := []string{mcpTopicSpeculativeCollision}
+	if _, err := srv.configureLiveSubscription(true, time.Hour, topics); err != nil {
+		t.Fatal(err)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		<-start
+		srv.stopLiveWatcher()
+	})
+	for range 16 {
+		wg.Go(func() {
+			<-start
+			if _, err := srv.configureLiveSubscription(true, time.Hour, topics); err != nil && !strings.Contains(err.Error(), "closed") {
+				t.Errorf("subscribe during shutdown: %v", err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	if _, err := srv.configureLiveSubscription(true, time.Hour, topics); err == nil || !strings.Contains(err.Error(), "closed") {
+		srv.stopLiveWatcher()
+		t.Fatalf("subscribe after shutdown returned %v, want closed error", err)
+	}
+	ctrl.mu.Lock()
+	defer ctrl.mu.Unlock()
+	if ctrl.watcher != nil {
+		t.Error("watcher still installed after shutdown")
+	}
+}
+
 func TestMCPLive_ToolRegistrationAndWatchFlagDefault(t *testing.T) {
 	cmd := newMCPServeCmd()
 	watchFlag := cmd.Flags().Lookup("watch")
@@ -910,4 +1046,24 @@ func Beta(y int) int {
 	if onDemand.Source != "on_demand" || onDemand.Counts.Agents != 2 || onDemand.Counts.Conflict != 1 {
 		t.Fatalf("unexpected on-demand status: source=%q counts=%+v", onDemand.Source, onDemand.Counts)
 	}
+
+	t.Run("configured_repo", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		srv := newMCPServer(strings.NewReader(""), io.Discard, io.Discard)
+		srv.ensureLiveController().setRepoDir(dir)
+		_, statusVal, err := srv.dispatchLiveTool("graft_coordd_speculative_status", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status := statusVal.(JSONCoorddSpeculativeStatusOutput); status.Counts.Conflict != 1 {
+			t.Fatalf("expected conflict from configured repo, got %+v", status.Counts)
+		}
+		_, syncVal, err := srv.dispatchLiveTool("graft_coordd_sync_overlay_draft", map[string]any{"agent_id": "agent-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if synced := syncVal.(JSONCoorddSyncOverlayDraftOutput); synced.DraftTreeHash != syncA.DraftTreeHash {
+			t.Fatalf("synced draft = %s, want %s", synced.DraftTreeHash, syncA.DraftTreeHash)
+		}
+	})
 }

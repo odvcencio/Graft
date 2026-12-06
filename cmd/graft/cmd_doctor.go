@@ -286,12 +286,21 @@ func doctorProbeBwrap(ctx context.Context) JSONDoctorGlobalTool {
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	raw, err := exec.CommandContext(probeCtx, bwrapPath, "--version").CombinedOutput()
+	var buf bytes.Buffer
+	err = repo.RunExternalProcess(repo.ExternalProcessSpec{
+		Context: probeCtx,
+		Dir:     os.TempDir(),
+		Path:    bwrapPath,
+		Args:    []string{"--version"},
+		Stdout:  &buf,
+		Stderr:  &buf,
+		Label:   "doctor:bwrap-version",
+	})
 	if err != nil {
 		out.Error = strings.TrimSpace(err.Error())
 		return out
 	}
-	out.Version = strings.TrimSpace(string(raw))
+	out.Version = strings.TrimSpace(buf.String())
 	return out
 }
 

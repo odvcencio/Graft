@@ -1,19 +1,21 @@
 package coordd
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/odvcencio/graft/pkg/repo"
 )
 
 // OverlayMode indicates whether the prepared sandbox uses bubblewrap's kernel
@@ -100,11 +102,20 @@ func BwrapSupportsKernelOverlay() bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "bwrap", "--help").CombinedOutput()
+	var buf bytes.Buffer
+	err := repo.RunExternalProcess(repo.ExternalProcessSpec{
+		Context: ctx,
+		Dir:     os.TempDir(),
+		Path:    "bwrap",
+		Args:    []string{"--help"},
+		Stdout:  &buf,
+		Stderr:  &buf,
+		Label:   "overlay:bwrap-help",
+	})
 	if err != nil {
 		return false
 	}
-	help := string(out)
+	help := buf.String()
 	return strings.Contains(help, "--overlay-src") && strings.Contains(help, "--overlay ")
 }
 

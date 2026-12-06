@@ -1,12 +1,14 @@
 package tqindex
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/odvcencio/graft/pkg/object"
@@ -303,5 +305,180 @@ func TestOpenWithSidecarsValidationAndVerifySidecars(t *testing.T) {
 	writeTestGTQV(t, vecPath, dimCodec, []*Record{dimRec})
 	if _, err := OpenWithSidecars(vecPath, packDir); err == nil {
 		t.Fatal("expected OpenWithSidecars to reject sidecar with mismatched dimension")
+	}
+}
+
+func testPackDeltaRecords(t *testing.T, codec *Codec) (parent, child, upgrade *Record) {
+	t.Helper()
+	parentInput := ChunkInput{ChunkHash: testHash("pack-delta-parent")}
+	parentVec := make([]float32, codec.Dim())
+	parentVec[0] = 1
+	parent, err := codec.EncodeKeyframe(parentInput, TierStructural, parentVec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	childInput := ChunkInput{
+		ChunkHash:       testHash("pack-delta-child"),
+		ParentChunkHash: parent.ChunkHash,
+		Path:            "pkg/auth.go",
+		IdentityKey:     "decl:function::CheckToken:0",
+		DeclKind:        "function",
+		Signature:       "func CheckToken() bool",
+	}
+	childVec := append([]float32(nil), parentVec...)
+	childVec[1] = 0.01
+	child, err = codec.EncodeLineage(childInput, TierStructural, parentVec, childVec)
+	if err != nil || !child.IsDelta {
+		t.Fatalf("EncodeLineage: expected delta, got %v (error: %v)", child, err)
+	}
+
+	upgradeVec := make([]float32, codec.Dim())
+	upgradeVec[1] = 1
+	upgrade, err = codec.EncodeKeyframe(parentInput, TierNeural, upgradeVec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parent, child, upgrade
+}
+
+func checkPackDeltaPromotion(t *testing.T, codec *Codec, parent, delta, got *Record) {
+	t.Helper()
+	if got == nil || got.IsDelta || got.Tier != delta.Tier || got.ParentChunkHash != delta.ParentChunkHash ||
+		got.Path != delta.Path || got.IdentityKey != delta.IdentityKey || got.DeclKind != delta.DeclKind ||
+		got.Signature != delta.Signature || got.SemanticDrift != delta.SemanticDrift || got.CosineSim != delta.CosineSim {
+		t.Fatalf("promoted record must retain delta metadata as a keyframe: %+v", got)
+	}
+	parentVec, err := codec.ReconstructFloat32(parent, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vec, err := codec.ReconstructFloat32(delta, parentVec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := codec.EncodeKeyframe(ChunkInput{}, delta.Tier, vec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.MatryoshkaCode, want.MatryoshkaCode) {
+		t.Fatal("promoted keyframe does not match the vector reconstructed with the original parent")
+	}
+}
+
+func TestGTQVRejectsCrossTierDelta(t *testing.T) {
+	codec := DefaultCodec()
+	_, child, upgrade := testPackDeltaRecords(t, codec)
+	raw, err := MarshalGTQV(codec, []*Record{upgrade, child})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := UnmarshalGTQV(raw); err == nil || !strings.Contains(err.Error(), "tier") {
+		t.Fatalf("UnmarshalGTQV error = %v, want delta parent tier mismatch", err)
+	}
+}
+
+func TestPackSidecarsPromoteDeltaBeforeParentTierUpgrade(t *testing.T) {
+	codec := DefaultCodec()
+	parent, child, upgrade := testPackDeltaRecords(t, codec)
+	for _, upgradeFirst := range []bool{false, true} {
+		name := "upgrade-last"
+		if upgradeFirst {
+			name = "upgrade-first"
+		}
+		t.Run(name, func(t *testing.T) {
+			packDir := t.TempDir()
+			base, higher := "pack-a.gtqv", "pack-b.gtqv"
+			if upgradeFirst {
+				base, higher = higher, base
+			}
+			writeTestGTQV(t, filepath.Join(packDir, base), codec, []*Record{parent, child})
+			writeTestGTQV(t, filepath.Join(packDir, higher), codec, []*Record{upgrade})
+
+			idx, err := OpenWithSidecars("", packDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := idx.Get(parent.ChunkHash); !ok || got.Tier != TierNeural {
+				t.Fatalf("OpenWithSidecars parent = %+v, want TierNeural", got)
+			}
+			gotChild, _ := idx.Get(child.ChunkHash)
+			checkPackDeltaPromotion(t, codec, parent, child, gotChild)
+
+			_, records, _, err := LoadPackSidecars(packDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			loaded := make(map[object.Hash]*Record, len(records))
+			for _, rec := range records {
+				loaded[rec.ChunkHash] = rec
+			}
+			if got := loaded[parent.ChunkHash]; got == nil || got.Tier != TierNeural {
+				t.Fatalf("LoadPackSidecars parent = %+v, want TierNeural", got)
+			}
+			checkPackDeltaPromotion(t, codec, parent, child, loaded[child.ChunkHash])
+		})
+	}
+}
+
+func TestGTQVSavePromotesDeltaAfterConcurrentParentTierUpgrade(t *testing.T) {
+	codec := DefaultCodec()
+	parent, child, upgrade := testPackDeltaRecords(t, codec)
+	for _, childOnDisk := range []bool{false, true} {
+		name := "child-from-memory"
+		if childOnDisk {
+			name = "child-from-disk"
+		}
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "vectors.gtqv")
+			writeTestGTQV(t, path, codec, []*Record{parent})
+			idx, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if childOnDisk {
+				writeTestGTQV(t, path, codec, []*Record{parent, child})
+				idx.UpsertRecord(upgrade)
+			} else {
+				idx.UpsertRecord(child)
+				writeTestGTQV(t, path, codec, []*Record{upgrade})
+			}
+			if err := idx.Save(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := reopened.Get(parent.ChunkHash); !ok || got.Tier != TierNeural {
+				t.Fatalf("persisted parent = %+v, want TierNeural", got)
+			}
+			gotChild, _ := reopened.Get(child.ChunkHash)
+			checkPackDeltaPromotion(t, codec, parent, child, gotChild)
+		})
+	}
+}
+
+func TestPackSidecarsSkipSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	packDir := filepath.Join(dir, "pack")
+	codec := DefaultCodec()
+	parent, _, upgrade := testPackDeltaRecords(t, codec)
+	writeTestGTQV(t, filepath.Join(packDir, "pack-regular.gtqv"), codec, []*Record{parent})
+	target := filepath.Join(dir, "outside.gtqv")
+	writeTestGTQV(t, target, codec, []*Record{upgrade})
+	if err := os.Symlink(target, filepath.Join(packDir, "pack-linked.gtqv")); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := OpenWithSidecars("", packDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := idx.Get(parent.ChunkHash); !ok || got.Tier != TierStructural {
+		t.Fatalf("loaded parent = %+v, want TierStructural from regular file", got)
+	}
+	statuses, err := VerifySidecars(packDir)
+	if err != nil || len(statuses) != 1 || statuses[0].Name != "pack-regular.gtqv" || !statuses[0].OK {
+		t.Fatalf("VerifySidecars = %+v, %v, want one verified regular file", statuses, err)
 	}
 }

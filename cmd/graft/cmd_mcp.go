@@ -25,6 +25,8 @@ const (
 	mcpServerName      = "graft"
 	mcpServerVersion   = "0.2.0"
 	mcpProtocolVersion = "2024-11-05"
+	mcpMaxFrameBytes   = 16 << 20
+	mcpMaxHeaderBytes  = 64 << 10
 )
 
 func newMCPCmd() *cobra.Command {
@@ -170,6 +172,7 @@ type mcpServer struct {
 	withCodeintel bool
 	watch         bool
 	activity      *mcpActivityAccumulator
+	liveOnce      sync.Once
 	live          *mcpLiveController
 }
 
@@ -179,7 +182,7 @@ func newMCPServer(in io.Reader, out io.Writer, logOut io.Writer) *mcpServer {
 		writer: out,
 		log:    log.New(logOut, "graft-mcp: ", log.LstdFlags),
 	}
-	s.live = newMCPLiveController(s)
+	s.ensureLiveController()
 	return s
 }
 
@@ -425,18 +428,32 @@ func (s *mcpServer) writeFramed(payload []byte) error {
 
 func mcpReadFramedMessage(reader *bufio.Reader) ([]byte, error) {
 	contentLength := -1
+	headerBytes := 0
+	var fragments []byte
 	for {
-		line, err := reader.ReadString('\n')
+		chunk, err := reader.ReadSlice('\n')
+		headerBytes += len(chunk)
+		if headerBytes > mcpMaxHeaderBytes || (headerBytes == mcpMaxHeaderBytes && err == bufio.ErrBufferFull) {
+			return nil, fmt.Errorf("MCP headers exceed %d bytes", mcpMaxHeaderBytes)
+		}
+		if err == bufio.ErrBufferFull {
+			fragments = append(fragments, chunk...)
+			continue
+		}
 		if err != nil {
-			if err == io.EOF && line == "" {
-				return nil, io.EOF
-			}
 			return nil, err
 		}
+		if len(fragments) > 0 {
+			chunk = append(fragments, chunk...)
+			fragments = fragments[:0]
+		}
 
-		line = strings.TrimRight(line, "\r\n")
+		line := strings.TrimRight(string(chunk), "\r\n")
 		if line == "" {
 			break
+		}
+		if headerBytes == mcpMaxHeaderBytes {
+			return nil, fmt.Errorf("MCP headers exceed %d bytes", mcpMaxHeaderBytes)
 		}
 
 		parts := strings.SplitN(line, ":", 2)
@@ -451,6 +468,9 @@ func mcpReadFramedMessage(reader *bufio.Reader) ([]byte, error) {
 		parsed, parseErr := strconv.Atoi(value)
 		if parseErr != nil || parsed < 0 {
 			return nil, fmt.Errorf("invalid Content-Length %q", value)
+		}
+		if parsed > mcpMaxFrameBytes {
+			return nil, fmt.Errorf("Content-Length %d exceeds %d bytes", parsed, mcpMaxFrameBytes)
 		}
 		contentLength = parsed
 	}

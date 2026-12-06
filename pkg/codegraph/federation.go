@@ -700,7 +700,7 @@ func (fg *FederatedGraph) FindCrossRepoCallers(sourceRepo, symbolName string) []
 }
 
 // SearchFederatedSemantic opens each workspace's TurboQuant GTQV vector index
-// (.graft/objects/vectors.gtqv or .graft/vectors.gtqv) when present, skips
+// (primary GTQV file and any pack sidecars) when present, skips
 // repositories without an index gracefully, queries via tqindex's configured or
 // Tier-0 structural embedder, and merges top-K results across all workspaces by
 // descending score with deterministic tie-breaking (Repo, Path, IdentityKey).
@@ -755,12 +755,7 @@ func SearchFederatedSemanticWithEmbedder(ctx context.Context, workspaces map[str
 			continue
 		}
 
-		vecPath, ok := resolveWorkspaceVectorIndexPath(absPath)
-		if !ok {
-			continue
-		}
-
-		idx, err := tqindex.Open(vecPath)
+		idx, err := openWorkspaceVectorIndex(absPath)
 		if err != nil || idx == nil || idx.Len() == 0 {
 			continue
 		}
@@ -816,23 +811,34 @@ func SearchFederatedSemanticWithEmbedder(ctx context.Context, workspaces map[str
 	return merged, nil
 }
 
-func resolveWorkspaceVectorIndexPath(absRepoPath string) (string, bool) {
-	if r := openExactGraftRepo(absRepoPath); r != nil {
-		p := r.VectorsIndexPath()
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return p, true
+func openWorkspaceVectorIndex(absPath string) (*tqindex.Index, error) {
+	objectsDir := filepath.Join(absPath, ".graft", "objects")
+	packDir := filepath.Join(objectsDir, "pack")
+	legacyPath := filepath.Join(absPath, ".graft", "vectors.gtqv")
+	if r := openExactGraftRepo(absPath); r != nil {
+		idx, err := r.OpenVectorIndex()
+		if err != nil || idx == nil || idx.Len() > 0 {
+			return idx, err
 		}
+		// A legacy .graft directory can open as a repo with an empty index.
+		if info, err := os.Stat(legacyPath); err == nil && !info.IsDir() {
+			return tqindex.OpenWithSidecars(legacyPath, r.VectorPackDir())
+		}
+		return idx, nil
 	}
 	candidates := []string{
-		filepath.Join(absRepoPath, ".graft", "objects", "vectors.gtqv"),
-		filepath.Join(absRepoPath, ".graft", "vectors.gtqv"),
+		filepath.Join(objectsDir, "vectors.gtqv"),
+		legacyPath,
 	}
 	for _, p := range candidates {
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return p, true
+			return tqindex.OpenWithSidecars(p, packDir)
 		}
 	}
-	return "", false
+	if info, err := os.Stat(packDir); err == nil && info.IsDir() {
+		return tqindex.OpenWithSidecars("", packDir)
+	}
+	return nil, nil
 }
 
 func bareSymbolName(key string) string {

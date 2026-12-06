@@ -258,6 +258,9 @@ func SaveSpawnRecord(graftDir string, record *SpawnRecord) error {
 }
 
 func LoadSpawnRecord(graftDir, id string) (*SpawnRecord, error) {
+	if id == "" || id == "." || strings.ContainsAny(id, "/\\\x00") || strings.Contains(id, "..") {
+		return nil, fmt.Errorf("invalid spawn record ID %q", id)
+	}
 	data, err := os.ReadFile(SpawnRecordPath(graftDir, id))
 	if err != nil {
 		if os.IsNotExist(err) {

@@ -65,7 +65,7 @@ Built on top of Layer 1 structural objects, code graphs, and vector lineage.
   pairwise `SpeculativeMergeMatrix` tracking in `coordd`, fail-closed
   `host-bwrap` ephemeral scoped overlay sandboxes with
   `os.OpenRoot`/`O_NOFOLLOW` draft syncing (`graft_spawn`), and live MCP
-  speculative-collision and feed push notifications (`graft mcp --watch`,
+  speculative-collision and feed push notifications (`graft mcp serve --watch`,
   `graft_coord_subscribe`, `graft_coordd_speculative_status`,
   `graft_coordd_sync_overlay_draft`).
 - **Federated Cross-Repo Impact Analysis**: Upgraded multi-language
