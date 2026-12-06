@@ -2,13 +2,109 @@ package coord
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/odvcencio/graft/pkg/codegraph"
 )
+
+// LeaseMode uses the same values as coordination claims.
+type LeaseMode = ClaimMode
+
+const (
+	LeaseModeEditing       = ClaimEditing
+	LeaseModeWatching      = ClaimWatching
+	LeaseModeBodyEdit      = ClaimBodyEdit
+	LeaseModeSignatureEdit = ClaimSignatureEdit
+)
+
+type CrossRepoSignatureImpact struct {
+	EntityKey               string                         `json:"entity_key"`
+	AffectedRepos           []string                       `json:"affected_repos"`
+	Callers                 []codegraph.FederatedImpactHit `json:"callers"`
+	RequiresContractSignOff bool                           `json:"requires_contract_sign_off"`
+	Warnings                []string                       `json:"warnings,omitempty"`
+}
+
+// CheckCrossRepoSignatureLease reports downstream callers that need contract
+// sign-off before a signature edit. The key may be qualified as repo::entity
+// or repo::file::entity to distinguish declarations that share an identity key.
+func CheckCrossRepoSignatureLease(workspaces map[string]string, entityKey string, mode LeaseMode) (*CrossRepoSignatureImpact, error) {
+	key := strings.TrimSpace(entityKey)
+	impact := &CrossRepoSignatureImpact{
+		EntityKey: key, AffectedRepos: []string{}, Callers: []codegraph.FederatedImpactHit{},
+	}
+	if mode != LeaseModeSignatureEdit {
+		return impact, nil
+	}
+	if key == "" {
+		return nil, fmt.Errorf("entity key is required for a signature edit")
+	}
+	graph, err := codegraph.BuildFederatedGraph(workspaces)
+	if err != nil {
+		return nil, err
+	}
+	impact.Warnings = graph.Warnings
+
+	var sourceRepo, sourceFile string
+	if prefix, rest, found := strings.Cut(key, "::"); found && !strings.HasPrefix(key, "decl:") {
+		if graph.Repos[prefix] != nil {
+			sourceRepo, key = prefix, rest
+		} else if filepath.Ext(prefix) == "" || !strings.HasPrefix(rest, "decl:") {
+			return nil, fmt.Errorf("signature lease source workspace %q could not be indexed", prefix)
+		}
+	}
+	if prefix, rest, found := strings.Cut(key, "::"); found && !strings.HasPrefix(key, "decl:") {
+		sourceFile, key = filepath.ToSlash(filepath.Clean(prefix)), rest
+	}
+	if key == "" {
+		return nil, fmt.Errorf("entity key is required for a signature edit")
+	}
+	symbolName := extractNameFromKey(key)
+	structural := strings.HasPrefix(key, "decl:")
+
+	affected := make(map[string]bool)
+	seen := make(map[codegraph.FederatedImpactHit]bool)
+	for _, name := range graph.RepoNames {
+		if sourceRepo != "" && name != sourceRepo {
+			continue
+		}
+		fr := graph.Repos[name]
+		queries := make(map[string]bool)
+		for _, sym := range fr.Symbols {
+			if sourceFile != "" && sym.File != sourceFile {
+				continue
+			}
+			query := sym.Name
+			if sym.Language == "go" && fr.ModulePath != "" {
+				query = codegraph.QualifiedSymbolName(fr.ModulePath, sym.PkgDir, sym.Name)
+			}
+			if key == sym.Key || key == query || (!structural && (symbolName == sym.Name || key == sym.DisplayName())) {
+				queries[query] = true
+			}
+		}
+		for _, query := range slices.Sorted(maps.Keys(queries)) {
+			for _, caller := range graph.FindCrossRepoCallers(name, query) {
+				if seen[caller] {
+					continue
+				}
+				seen[caller] = true
+				affected[caller.TargetRepo] = true
+				impact.Callers = append(impact.Callers, caller)
+			}
+		}
+	}
+	for name := range affected {
+		impact.AffectedRepos = append(impact.AffectedRepos, name)
+	}
+	slices.Sort(impact.AffectedRepos)
+	impact.RequiresContractSignOff = len(impact.Callers) > 0
+	return impact, nil
+}
 
 // AnalyzeImpact computes cross-repo impact for a set of entity changes.
 // It combines the Go go.mod workspace dependency graph, the Layer 1

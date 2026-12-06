@@ -16,7 +16,9 @@ import (
 
 	"github.com/odvcencio/graft/pkg/coord"
 	"github.com/odvcencio/graft/pkg/coordd"
+	"github.com/odvcencio/graft/pkg/object"
 	"github.com/odvcencio/graft/pkg/repo"
+	"github.com/stretchr/testify/require"
 )
 
 // --- Framed JSON-RPC test harness helpers ---
@@ -454,11 +456,67 @@ func TestMCPLive_ToolRegistrationAndWatchFlagDefault(t *testing.T) {
 		"graft_coord_subscribe",
 		"graft_coordd_speculative_status",
 		"graft_coordd_sync_overlay_draft",
+		"graft_coordd_integration_queue",
 	} {
 		if !seen[required] {
 			t.Fatalf("tool %q missing from tools/list", required)
 		}
 	}
+}
+
+func TestMCPIntegrationQueue(t *testing.T) {
+	r, dir := initLiveTestRepo(t, map[string]string{"readme.txt": "base\n"})
+	head, err := r.ResolveRef("HEAD")
+	require.NoError(t, err)
+	base, err := r.Store.ReadCommit(head)
+	require.NoError(t, err)
+	require.NoError(t, r.UpdateRef("refs/heads/release/current", head))
+	matrix := coordd.NewSpeculativeMergeMatrix(r, nil)
+	matrix.SetBaseTree(base.TreeHash)
+	for _, agent := range []string{"alpha", "bravo"} {
+		tree, err := r.Store.ReadTree(base.TreeHash)
+		require.NoError(t, err)
+		blob, err := r.Store.WriteBlob(&object.Blob{Data: []byte(agent)})
+		require.NoError(t, err)
+		tree.Entries = append(tree.Entries, object.TreeEntry{Name: agent + ".txt", BlobHash: blob, Mode: object.TreeModeFile})
+		draftTree, err := r.Store.WriteTree(tree)
+		require.NoError(t, err)
+		draft, err := r.Store.WriteCommit(&object.CommitObj{TreeHash: draftTree, Parents: []object.Hash{head}, Message: agent})
+		require.NoError(t, err)
+		require.NoError(t, r.UpdateRef("refs/coord/drafts/"+agent, draft))
+		_, err = matrix.UpdateAgentDraft(agent, draftTree)
+		require.NoError(t, err)
+	}
+
+	h := startMCPPipeHarness(t, dir, false)
+	const tool = "graft_coordd_integration_queue"
+	const target = "release/current"
+	bad := h.callTool(1, tool, map[string]any{"action": "run", "target_ref": target, "dry_run": "true"})
+	require.True(t, bad.IsError)
+	previewResult := h.callTool(2, tool, map[string]any{"action": "run", "target_ref": target, "dry_run": true, "agents": []string{"bravo"}})
+	require.False(t, previewResult.IsError, "%+v", previewResult)
+	var preview coordd.IntegrationReceipt
+	require.NoError(t, json.Unmarshal([]byte(previewResult.Content[0].Text), &preview))
+	require.Equal(t, "dry_run", preview.Status)
+	require.Equal(t, []string{"bravo"}, preview.IncludedAgents)
+	_, err = r.ResolveRef(preview.IntegrationRef)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	h.server.ensureLiveController().attachMatrix(matrix)
+	runResult := h.callTool(3, tool, map[string]any{"action": "run", "target_ref": "refs/heads/" + target, "agents": []string{"bravo"}})
+	require.False(t, runResult.IsError, "%+v", runResult)
+	var receipt coordd.IntegrationReceipt
+	require.NoError(t, json.Unmarshal([]byte(runResult.Content[0].Text), &receipt))
+	require.Equal(t, "integrated", receipt.Status)
+	require.Equal(t, []string{"bravo.txt"}, receipt.TouchedPaths)
+
+	statusResult := h.callTool(4, tool, map[string]any{"action": "status", "target_ref": receipt.IntegrationRef})
+	require.False(t, statusResult.IsError, "%+v", statusResult)
+	var status coordd.IntegrationQueueStatus
+	require.NoError(t, json.Unmarshal([]byte(statusResult.Content[0].Text), &status))
+	require.Equal(t, "refs/coord/integration/"+target, status.IntegrationRef)
+	require.Equal(t, receipt.ResultingCommit, status.Tip)
+	require.Equal(t, []coordd.IntegrationReceipt{receipt}, status.Receipts)
 }
 
 func TestMCPLive_ShardedFeedNotificationsInterleavedWithConcurrentRequests(t *testing.T) {
