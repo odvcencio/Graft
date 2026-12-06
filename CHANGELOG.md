@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.11.1
+
+Patch release fixing `windows/amd64` cross-compilation and adding Layer 1 hybrid
+RRF search, persistent embedding caching, and PPR + TurboQuant context packing.
+
+### Fixes
+
+- **Windows Cross-Compilation**: Split `syscall.O_NOFOLLOW` into OS-specific
+  helpers (`pkg/coordd/nofollow_unix.go`, `pkg/coordd/nofollow_windows.go`) so
+  `GOOS=windows GOARCH=amd64 CGO_ENABLED=0` builds cleanly alongside Linux and
+  macOS targets.
+
+### Layer 1: Next-Gen Chunk-Native VCS
+
+- **Hybrid BM25 + TurboQuant RRF Search**: Added `tqindex.Index.HybridSearch`
+  combining TurboQuant semantic search with BM25 lexical scoring via
+  deterministic Reciprocal Rank Fusion (`RRF`) and exact-identifier boosting,
+  wired into `graft grep --semantic --hybrid` and MCP
+  `graft_ci_semantic_search`.
+- **Content-Addressed Embedding Cache & Batch Reindex**: Added
+  `pkg/tqindex/cache.go` (`EmbeddingCache` + `UpsertChunkBatch`) and wired
+  `--batch-size`, `--concurrency`, and cache hit/miss reporting into
+  `graft vectors index`.
+- **PPR + TurboQuant Token-Budgeted Context Packing**: Added deterministic
+  Personalized PageRank + TurboQuant hybrid context packing
+  (`pkg/codegraph/ppr.go`) wired into `graft context --budget --query --semantic`
+  (`--budget 0` preserves legacy output; strict Layer 1 zero-coord boundary).
+
 ## v0.11.0
 
 `v0.11.0` establishes Graft's two-layer architecture—separating a pure,
