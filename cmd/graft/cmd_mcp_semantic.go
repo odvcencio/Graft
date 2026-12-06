@@ -25,6 +25,7 @@ func mcpSemanticToolDefs() []mcpTool {
 					"top_k":       {Type: "integer", Description: "maximum number of results to return (default 10)"},
 					"min_score":   {Type: "number", Description: "minimum cosine similarity score threshold (optional)"},
 					"fastscan":    {Type: "boolean", Description: "use AVX2/NEON FastScan SIMD scoring instead of Matryoshka two-stage funnel (default false)"},
+					"hybrid":      {Type: "boolean", Description: "combine semantic and lexical rankings and return fused scores (default false)"},
 					"history":     {Type: "boolean", Description: "search across commit history in addition to HEAD (default false)"},
 					"max_commits": {Type: "integer", Description: "maximum number of historical commits to scan when history=true (default 200)"},
 					"path_prefix": {Type: "string", Description: "restrict results to file paths matching this prefix, e.g. 'pkg/repo/' (optional)"},
@@ -90,6 +91,7 @@ func mcpToolCISemanticSearch(ctx context.Context, r *repo.Repo, args map[string]
 	}
 
 	fastscan := mcpArgBool(args, "fastscan")
+	hybrid := mcpArgBool(args, "hybrid")
 	history := mcpArgBool(args, "history")
 
 	maxCommits := 0
@@ -122,7 +124,7 @@ func mcpToolCISemanticSearch(ctx context.Context, r *repo.Repo, args map[string]
 		}
 	}
 
-	results, err := r.SemanticSearch(ctx, query, repo.SemanticSearchOptions{
+	results, err := searchSemanticChunks(ctx, r, query, repo.SemanticSearchOptions{
 		TopK:        topK,
 		MinScore:    minScore,
 		UseFastScan: fastscan,
@@ -130,7 +132,7 @@ func mcpToolCISemanticSearch(ctx context.Context, r *repo.Repo, args map[string]
 		MaxCommits:  maxCommits,
 		PathPrefix:  pathPrefix,
 		DeclKind:    declKind,
-	})
+	}, hybrid)
 	if err != nil {
 		return nil, err
 	}

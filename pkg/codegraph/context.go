@@ -225,11 +225,10 @@ func MatchesDeclarationKindFilter(e entity.Entity, filter string) bool {
 // BuildEntityContext resolves <path::entity> and assembles a token-budgeted
 // structural context window using pure Layer 1 VCS & codegraph indices.
 func BuildEntityContext(r *repo.Repo, selector string, budget int) (*EntityContextResult, error) {
-	file, sel, ok := strings.Cut(selector, "::")
-	if !ok || file == "" || sel == "" {
-		return nil, fmt.Errorf("selector must be <path::entity>, got %q", selector)
+	file, sel, err := splitContextSelector(selector)
+	if err != nil {
+		return nil, err
 	}
-	file = filepath.ToSlash(file)
 	root := r.RootDir
 
 	modulePath := ""
@@ -311,6 +310,14 @@ func BuildEntityContext(r *repo.Repo, selector string, budget int) (*EntityConte
 
 	res := AssembleEntityContext(target.Section(), depSections, depnSections, budget)
 	return &res, nil
+}
+
+func splitContextSelector(selector string) (file, entity string, err error) {
+	file, entity, ok := strings.Cut(selector, "::")
+	if !ok || file == "" || entity == "" {
+		return "", "", fmt.Errorf("selector must be <path::entity>, got %q", selector)
+	}
+	return filepath.ToSlash(file), entity, nil
 }
 
 func resolveContextTargetAndRefs(root, file, sel string) (SymbolDef, []entity.Reference, bool) {
