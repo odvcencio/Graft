@@ -19,6 +19,7 @@ rule SameAgentClaim priority 5 {
     when {
         existing_claim.exists == true
         and existing_claim.same_agent == true
+        and (claim_mode != "signature_edit" or caller_impact_count == 0)
     }
     then Allow {
         code: "same_agent",

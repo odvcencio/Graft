@@ -650,3 +650,302 @@ func TestSignatureEdit_UsesPersistedRefIndex(t *testing.T) {
 		t.Fatalf("unexpected caller impact: %+v", rep.AffectedCallerClaims[0])
 	}
 }
+
+func TestSignatureEdit_PolicyEnforcedWhenUnclaimedAndSameAgentUpgrade(t *testing.T) {
+	setup := func(t *testing.T, conflictMode string) (*Coordinator, string, string) {
+		t.Helper()
+		c := newTestCoordinator(t)
+		c.Config.ConflictMode = conflictMode
+		if err := c.SaveRefIndex(&RefIndex{
+			ByCallee: map[string][]RefSite{
+				"FormatToken": {
+					{FromEntity: "decl:function_declaration::HandleLogin:0", File: "api.go", Line: 12},
+				},
+			},
+			ByEntity: map[string][]string{
+				"decl:function_declaration::HandleLogin:0": {"FormatToken"},
+			},
+		}); err != nil {
+			t.Fatalf("SaveRefIndex: %v", err)
+		}
+		idCaller, _ := c.RegisterAgent(AgentInfo{Name: "caller-agent", Workspace: "graft", Host: "test"})
+		idSig, _ := c.RegisterAgent(AgentInfo{Name: "sig-agent", Workspace: "graft", Host: "test"})
+		if err := c.AcquireClaim(idCaller, ClaimRequest{
+			EntityKey: "decl:function_declaration::HandleLogin:0",
+			File:      "api.go",
+			Mode:      ClaimBodyEdit,
+		}); err != nil {
+			t.Fatalf("AcquireClaim caller: %v", err)
+		}
+		return c, idCaller, idSig
+	}
+
+	// 1. Unclaimed target under hard_block -> blocked, claim NOT persisted.
+	t.Run("unclaimed hard_block", func(t *testing.T) {
+		c, _, idSig := setup(t, "hard_block")
+		targetKey := "decl:function_declaration::FormatToken:0"
+		_, err := c.AcquireClaimWithReport(idSig, ClaimRequest{
+			EntityKey: targetKey,
+			File:      "util.go",
+			Mode:      ClaimSignatureEdit,
+		})
+		conflict, ok := err.(*ClaimConflictError)
+		if !ok {
+			t.Fatalf("expected *ClaimConflictError, got %T: %v", err, err)
+		}
+		if conflict.Decision == nil || conflict.Decision.Action != "HardBlock" || conflict.Decision.Code != "signature_caller_impact" {
+			t.Fatalf("unexpected decision: %+v", conflict.Decision)
+		}
+		if cl, _ := c.LoadClaim(targetKey); cl != nil {
+			t.Fatalf("blocked signature_edit must not persist claim, got %+v", cl)
+		}
+	})
+
+	// 2. Unclaimed target under soft_block -> blocked with RequireForce=true, claim NOT persisted.
+	t.Run("unclaimed soft_block", func(t *testing.T) {
+		c, _, idSig := setup(t, "soft_block")
+		targetKey := "decl:function_declaration::FormatToken:0"
+		_, err := c.AcquireClaimWithReport(idSig, ClaimRequest{
+			EntityKey: targetKey,
+			File:      "util.go",
+			Mode:      ClaimSignatureEdit,
+		})
+		conflict, ok := err.(*ClaimConflictError)
+		if !ok {
+			t.Fatalf("expected *ClaimConflictError, got %T: %v", err, err)
+		}
+		if conflict.Decision == nil || conflict.Decision.Action != "SoftBlock" || !conflict.Decision.RequireForce || conflict.Decision.Code != "signature_caller_impact" {
+			t.Fatalf("unexpected soft_block decision: %+v", conflict.Decision)
+		}
+		if cl, _ := c.LoadClaim(targetKey); cl != nil {
+			t.Fatalf("soft-blocked signature_edit must not persist claim, got %+v", cl)
+		}
+	})
+
+	// 3. Same-agent upgrade from body_edit -> signature_edit must not be shadowed by SameAgentClaim.
+	t.Run("same agent upgrade blocked by caller impact", func(t *testing.T) {
+		c, _, idSig := setup(t, "soft_block")
+		targetKey := "decl:function_declaration::FormatToken:0"
+		if err := c.AcquireClaim(idSig, ClaimRequest{
+			EntityKey: targetKey,
+			File:      "util.go",
+			Mode:      ClaimBodyEdit,
+		}); err != nil {
+			t.Fatalf("AcquireClaim initial body_edit: %v", err)
+		}
+		_, err := c.AcquireClaimWithReport(idSig, ClaimRequest{
+			EntityKey: targetKey,
+			File:      "util.go",
+			Mode:      ClaimSignatureEdit,
+		})
+		conflict, ok := err.(*ClaimConflictError)
+		if !ok {
+			t.Fatalf("expected *ClaimConflictError on same-agent upgrade, got %T: %v", err, err)
+		}
+		if conflict.Decision == nil || conflict.Decision.Action != "SoftBlock" || conflict.Decision.Code != "signature_caller_impact" {
+			t.Fatalf("unexpected upgrade decision: %+v", conflict.Decision)
+		}
+		// Original body_edit lease remains untouched.
+		cl, err := c.LoadClaim(targetKey)
+		if err != nil || cl == nil || cl.Mode != ClaimBodyEdit {
+			t.Fatalf("expected original body_edit lease intact, got %+v err=%v", cl, err)
+		}
+	})
+}
+
+func TestClaimModeValidationAndDefaulting(t *testing.T) {
+	if !IsWriteClaimMode(ClaimEditing) || !IsWriteClaimMode(ClaimBodyEdit) || !IsWriteClaimMode(ClaimSignatureEdit) {
+		t.Fatal("IsWriteClaimMode must be true for editing, body_edit, signature_edit")
+	}
+	if IsWriteClaimMode(ClaimWatching) || IsWriteClaimMode("") || IsWriteClaimMode("unknown") {
+		t.Fatal("IsWriteClaimMode must be false for watching, empty, and unknown modes")
+	}
+
+	c := newTestCoordinator(t)
+	id, _ := c.RegisterAgent(AgentInfo{Name: "validator", Workspace: "graft", Host: "test"})
+
+	// Empty mode defaults to ClaimEditing.
+	rep, err := c.AcquireClaimWithReport(id, ClaimRequest{
+		EntityKey: "decl:function_declaration::DefaultMode:0",
+		File:      "default.go",
+	})
+	if err != nil {
+		t.Fatalf("AcquireClaimWithReport empty mode: %v", err)
+	}
+	if rep.Claim.Mode != ClaimEditing {
+		t.Fatalf("defaulted mode = %q, want %q", rep.Claim.Mode, ClaimEditing)
+	}
+
+	// Unknown mode is rejected (cannot bypass protected checks).
+	if _, err := c.AcquireClaimWithReport(id, ClaimRequest{
+		EntityKey: "decl:function_declaration::BadMode:0",
+		File:      "bad.go",
+		Mode:      "bogus_mode",
+	}); err == nil {
+		t.Fatal("expected error for unknown ClaimMode")
+	}
+}
+
+func TestBodyEdit_AutoPopulatesExpectedSignatureHash(t *testing.T) {
+	c := newTestCoordinator(t)
+	mustWriteFile(t, filepath.Join(c.Repo.RootDir, "calc.go"),
+		"package calc\n\nfunc Compute(x int) int {\n\treturn x * 2\n}\n")
+
+	id, _ := c.RegisterAgent(AgentInfo{Name: "auto-sig", Workspace: "graft", Host: "test"})
+	rep, err := c.AcquireClaimWithReport(id, ClaimRequest{
+		EntityKey: "decl:function_declaration::Compute:0",
+		File:      "calc.go",
+		Mode:      ClaimBodyEdit,
+	})
+	if err != nil {
+		t.Fatalf("AcquireClaimWithReport: %v", err)
+	}
+
+	wantSig := entity.ComputeSignatureHash("func Compute(x int) int")
+	if rep.Claim.ExpectedSignatureHash != wantSig {
+		t.Fatalf("ExpectedSignatureHash = %q, want %q", rep.Claim.ExpectedSignatureHash, wantSig)
+	}
+	if err := ValidateBodyEditInvariance(rep.Claim, wantSig); err != nil {
+		t.Fatalf("ValidateBodyEditInvariance unchanged: %v", err)
+	}
+	mutated := entity.ComputeSignatureHash("func Compute(x int, y int) int")
+	if err := ValidateBodyEditInvariance(rep.Claim, mutated); !errors.Is(err, ErrSignatureInvarianceViolation) {
+		t.Fatalf("expected ErrSignatureInvarianceViolation on mutated sig, got: %v", err)
+	}
+}
+
+func TestAcquireClaimCAS_SingleWinnerUnderContention(t *testing.T) {
+	c := newTestCoordinator(t)
+	const numAgents = 10
+	entityKey := "decl:function_declaration::StrictCAS:0"
+
+	agentIDs := make([]string, numAgents)
+	for i := 0; i < numAgents; i++ {
+		id, err := c.RegisterAgent(AgentInfo{Name: fmt.Sprintf("cas-%d", i), Workspace: "graft", Host: "test"})
+		if err != nil {
+			t.Fatalf("RegisterAgent %d: %v", i, err)
+		}
+		agentIDs[i] = id
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, numAgents)
+	for i := 0; i < numAgents; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = c.AcquireClaim(agentIDs[idx], ClaimRequest{
+				EntityKey: entityKey,
+				File:      "cas.go",
+				Mode:      ClaimBodyEdit,
+			})
+		}(i)
+	}
+	wg.Wait()
+
+	winners := 0
+	conflicts := 0
+	for i, err := range errs {
+		if err == nil {
+			winners++
+		} else if _, ok := err.(*ClaimConflictError); ok {
+			conflicts++
+		} else {
+			t.Fatalf("agent %d got unexpected non-conflict error: %v", i, err)
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("expected exactly 1 CAS winner, got %d (conflicts=%d)", winners, conflicts)
+	}
+	if conflicts != numAgents-1 {
+		t.Fatalf("expected %d ClaimConflictErrors, got %d", numAgents-1, conflicts)
+	}
+}
+
+func TestClaimTombstoneIgnoredAndReclaimable(t *testing.T) {
+	c := newTestCoordinator(t)
+	id, _ := c.RegisterAgent(AgentInfo{Name: "reclaimer", Workspace: "graft", Host: "test"})
+	entityKey := "decl:function_declaration::Tombstoned:0"
+	keyHash := EntityKeyHash(entityKey)
+
+	// Simulate crash after ReleaseClaim step 1 (tombstone written, ref not deleted).
+	tombstone := ClaimInfo{
+		EntityKey:     entityKey,
+		EntityKeyHash: keyHash,
+		File:          "tomb.go",
+		Agent:         "",
+		AgentName:     "",
+		Mode:          ClaimEditing,
+	}
+	h, err := c.writeJSONBlob(tombstone)
+	if err != nil {
+		t.Fatalf("write tombstone blob: %v", err)
+	}
+	if err := c.Repo.UpdateRef(refPath("claims", keyHash), h); err != nil {
+		t.Fatalf("write tombstone ref: %v", err)
+	}
+
+	if cl, err := c.LoadClaim(entityKey); err != nil || cl != nil {
+		t.Fatalf("LoadClaim on tombstone = (%+v, %v), want (nil, nil)", cl, err)
+	}
+	if claims, err := c.ListClaims(); err != nil || len(claims) != 0 {
+		t.Fatalf("ListClaims with tombstone = (%+v, %v), want empty", claims, err)
+	}
+
+	// New agent should cleanly claim over the orphaned tombstone.
+	rep, err := c.AcquireClaimWithReport(id, ClaimRequest{
+		EntityKey: entityKey,
+		File:      "tomb.go",
+		Mode:      ClaimBodyEdit,
+	})
+	if err != nil {
+		t.Fatalf("AcquireClaimWithReport over tombstone: %v", err)
+	}
+	if rep.Claim == nil || rep.Claim.Agent != id {
+		t.Fatalf("expected reclaimer to own claim, got %+v", rep.Claim)
+	}
+}
+
+func TestWatchSanitizesMaliciousAgentID(t *testing.T) {
+	c := newTestCoordinator(t)
+	entityKey := "decl:function_declaration::WatchTarget:0"
+	keyHash := EntityKeyHash(entityKey)
+
+	weirdIDs := []string{"../claims/evil", ".", "..", "agent.lock", "a/b/c"}
+	for _, agentID := range weirdIDs {
+		if err := c.AcquireClaim(agentID, ClaimRequest{
+			EntityKey: entityKey,
+			File:      "watch.go",
+			Mode:      ClaimWatching,
+		}); err != nil {
+			t.Fatalf("AcquireClaim watch %q: %v", agentID, err)
+		}
+	}
+
+	// No claim refs should have been created by path-traversal watch agent IDs.
+	claims, err := c.ListClaims()
+	if err != nil {
+		t.Fatalf("ListClaims: %v", err)
+	}
+	if len(claims) != 0 {
+		t.Fatalf("malicious watch agent ID leaked into claims: %+v", claims)
+	}
+
+	watches, err := c.ListWatches()
+	if err != nil {
+		t.Fatalf("ListWatches: %v", err)
+	}
+	if len(watches) != len(weirdIDs) {
+		t.Fatalf("expected %d watches, got %d", len(weirdIDs), len(watches))
+	}
+
+	for _, agentID := range weirdIDs {
+		if err := c.ReleaseWatch(keyHash, agentID); err != nil {
+			t.Fatalf("ReleaseWatch %q: %v", agentID, err)
+		}
+	}
+	watches, _ = c.ListWatches()
+	if len(watches) != 0 {
+		t.Fatalf("expected 0 watches after release, got %d", len(watches))
+	}
+}

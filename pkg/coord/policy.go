@@ -243,6 +243,12 @@ func (c *Coordinator) claimPolicyInputWithSignals(agentID string, req ClaimReque
 		conflictMode = c.Config.ConflictMode
 	}
 
+	mode := req.Mode
+	if mode == "" {
+		mode = ClaimEditing
+	}
+	req.Mode = mode
+
 	callerImpact := 0
 	if precomputedCallerImpact != nil {
 		callerImpact = *precomputedCallerImpact
@@ -286,7 +292,7 @@ func (c *Coordinator) claimPolicyInputWithSignals(agentID string, req ClaimReque
 		Entity: ClaimPolicyEntity{
 			Key:       req.EntityKey,
 			File:      req.File,
-			Protected: isWriteClaimMode(req.Mode) && c.IsEntityProtected(req.EntityKey),
+			Protected: IsWriteClaimMode(req.Mode) && c.IsEntityProtected(req.EntityKey),
 		},
 	}
 

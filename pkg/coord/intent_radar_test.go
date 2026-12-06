@@ -2,6 +2,7 @@ package coord
 
 import (
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 
@@ -289,5 +290,43 @@ func TestIntentTQ_AcquireClaimWithReportIntegration(t *testing.T) {
 	}
 	if len(repC.IntentCollisions) != 0 {
 		t.Fatalf("expected 0 collisions for unrelated intent C, got %+v", repC.IntentCollisions)
+	}
+}
+
+func TestIntentTQ_RejectsMalformedPayloadAndGuardsNaN(t *testing.T) {
+	c := newTestCoordinator(t)
+	id, _ := c.RegisterAgent(AgentInfo{Name: "bad-tq", Workspace: "graft", Host: "test"})
+	entityKey := "decl:function_declaration::CorruptTQ:0"
+
+	if _, err := c.AcquireClaimWithReport(id, ClaimRequest{
+		EntityKey: entityKey,
+		File:      "corrupt.go",
+		Mode:      ClaimBodyEdit,
+		IntentTQ:  []byte("not-a-valid-matryoshka-payload"),
+	}); err == nil {
+		t.Fatal("expected error rejecting malformed IntentTQ payload")
+	}
+	if cl, err := c.LoadClaim(entityKey); err != nil || cl != nil {
+		t.Fatalf("malformed IntentTQ must not persist claim, got (%+v, %v)", cl, err)
+	}
+
+	// NaN / Inf guards.
+	if got := clampCosineSim(float32(math.NaN())); got != 0 {
+		t.Fatalf("clampCosineSim(NaN) = %v, want 0", got)
+	}
+	if got := clampCosineSim(float32(math.Inf(1))); got != 0 {
+		t.Fatalf("clampCosineSim(+Inf) = %v, want 0", got)
+	}
+	if got := clampCosineSim(float32(math.Inf(-1))); got != 0 {
+		t.Fatalf("clampCosineSim(-Inf) = %v, want 0", got)
+	}
+	if normalizeFloat32L2([]float32{float32(math.NaN()), 1.0}) {
+		t.Fatal("normalizeFloat32L2 should reject NaN vector")
+	}
+	if normalizeFloat32L2([]float32{float32(math.Inf(1)), 1.0}) {
+		t.Fatal("normalizeFloat32L2 should reject Inf vector")
+	}
+	if normalizeFloat32L2([]float32{0, 0, 0}) {
+		t.Fatal("normalizeFloat32L2 should reject zero vector")
 	}
 }
