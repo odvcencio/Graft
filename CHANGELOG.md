@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.12.0
+
+### Layer 1
+
+- HTTP and local remotes sync `.gtqv` vector sidecars with
+  `CapabilityGTQVSidecars` negotiation.
+- `graft merge --explain` shows how Graft resolved a structural merge.
+- Upgrade Canopy to v0.19.0.
+- Expand CI to five Linux, macOS, and Windows targets and add enterprise
+  release and vulnerability checks.
+
+### Layer 2
+
+- The autonomous speculative integration queue batches compatible agent
+  drafts. Use `graft_coordd_integration_queue` to inspect or run the queue.
+- Cross-repository 3D lease checks cover `signature_edit` changes and their
+  callers.
+- `graft mcp serve --relay-url` relays Orchard coordination feed and
+  integration updates over SSE. Set `--relay-token-env` for authenticated
+  streams.
+
 ## v0.11.1
 
 Patch release fixing `windows/amd64` cross-compilation and adding Layer 1 hybrid

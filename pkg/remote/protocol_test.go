@@ -163,6 +163,9 @@ func TestSupportedProtocolContractMatchesClientConstants(t *testing.T) {
 	if got := strings.Join(contract.ClientCapabilities, ","); got != ParseCapabilities(ClientCapabilities).String() {
 		t.Fatalf("ClientCapabilities = %q, want %q", got, ParseCapabilities(ClientCapabilities).String())
 	}
+	if ClientCapabilities != "pack,zstd,sideband,resumable-pack,gtqv-sidecars" {
+		t.Fatalf("unexpected advertised capabilities: %q", ClientCapabilities)
+	}
 	if !protocolHeaderExists(contract.Headers, headerProtocol, "request", true) {
 		t.Fatalf("contract headers missing required request %s: %#v", headerProtocol, contract.Headers)
 	}
@@ -184,6 +187,22 @@ func TestSupportedProtocolContractMatchesClientConstants(t *testing.T) {
 	if contract.ErrorShape.CodeField != "code" || contract.ErrorShape.MessageField != "error" || contract.ErrorShape.DetailField != "detail" {
 		t.Fatalf("unexpected error shape: %#v", contract.ErrorShape)
 	}
+}
+
+func TestSupportedProtocolContractGTQVSidecars(t *testing.T) {
+	contract := SupportedProtocolContract()
+	for _, capability := range contract.DefinedCapabilities {
+		if capability.Name != CapGTQVSidecars {
+			continue
+		}
+		if !protocolEndpointExists(capability.Endpoints, "GET", "{base}/sidecars") ||
+			!protocolEndpointExists(capability.Endpoints, "GET", "{base}/sidecars/{name}") ||
+			!protocolEndpointExists(capability.Endpoints, "PUT", "{base}/sidecars/{name}") {
+			t.Fatalf("GTQV sidecar endpoints = %#v", capability.Endpoints)
+		}
+		return
+	}
+	t.Fatal("missing GTQV sidecar capability definition")
 }
 
 func protocolHeaderExists(headers []ProtocolHeader, name, direction string, required bool) bool {

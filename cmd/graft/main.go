@@ -11,7 +11,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var version = "0.11.1"
+var version = "0.12.0"
 var commit = "unknown"
 var buildTime = "unknown"
 

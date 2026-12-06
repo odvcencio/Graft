@@ -19,7 +19,7 @@ const (
 	ProtocolVersion = "1"
 
 	// ClientCapabilities lists all capabilities this client supports.
-	ClientCapabilities = "pack,zstd,sideband,resumable-pack"
+	ClientCapabilities = "pack,zstd,sideband,resumable-pack," + CapGTQVSidecars
 
 	headerProtocol     = "Graft-Protocol"
 	headerCapabilities = "Graft-Capabilities"
@@ -35,6 +35,7 @@ const (
 	CapFilter        = "filter"
 	CapIncludeTag    = "include-tag"
 	CapResumablePack = "resumable-pack"
+	CapGTQVSidecars  = CapabilityGTQVSidecars
 )
 
 // ValidateHash checks that a hash is a valid 64-character lowercase hex string (SHA-256).
@@ -143,8 +144,9 @@ type ProtocolHeader struct {
 }
 
 type ProtocolCapability struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Name        string             `json:"name"`
+	Description string             `json:"description"`
+	Endpoints   []ProtocolEndpoint `json:"endpoints,omitempty"`
 }
 
 type ProtocolTransport struct {
@@ -242,6 +244,36 @@ func SupportedProtocolContract() ProtocolContract {
 			{Name: CapFilter, Description: "partial clone object filters"},
 			{Name: CapIncludeTag, Description: "include tag objects when fetching tagged commits"},
 			{Name: CapResumablePack, Description: "chunked pack uploads with SHA-256 chunk hashes and retry tokens"},
+			{
+				Name:        CapGTQVSidecars,
+				Description: "transfer verified GTQV vector sidecars",
+				Endpoints: []ProtocolEndpoint{
+					{
+						Name:                 "listSidecars",
+						Scope:                "repository",
+						Method:               "GET",
+						Path:                 "{base}/sidecars",
+						ResponseContentTypes: []string{"application/json"},
+						Description:          "list sidecar names and sizes in bytes as a JSON array",
+					},
+					{
+						Name:                 "downloadSidecar",
+						Scope:                "repository",
+						Method:               "GET",
+						Path:                 "{base}/sidecars/{name}",
+						ResponseContentTypes: []string{"application/octet-stream"},
+						Description:          "download a raw GTQV file by basename",
+					},
+					{
+						Name:                "uploadSidecar",
+						Scope:               "repository",
+						Method:              "PUT",
+						Path:                "{base}/sidecars/{name}",
+						RequestContentTypes: []string{"application/octet-stream"},
+						Description:         "upload a raw GTQV file of up to 64 MiB and receive HTTP 204",
+					},
+				},
+			},
 		},
 		Transports: []ProtocolTransport{
 			{
@@ -274,6 +306,8 @@ func SupportedProtocolContract() ProtocolContract {
 			{Name: "refs", Bytes: responseLimitRefs, Description: "GET {base}/refs response read cap"},
 			{Name: "batchObjects", Bytes: responseLimitBatch, Description: "POST {base}/objects/batch response read cap"},
 			{Name: "singleObject", Bytes: responseLimitObject, Description: "GET {base}/objects/{hash} response read cap"},
+			{Name: "listSidecars", Bytes: responseLimitSidecarList, Description: "GET {base}/sidecars response read cap"},
+			{Name: "downloadSidecar", Bytes: maxGTQVSidecarBytes, Description: "GET {base}/sidecars/{name} response read cap"},
 			{Name: "ack", Bytes: 1 << 20, Description: "ref update and object upload acknowledgement read cap"},
 		},
 		Endpoints: []ProtocolEndpoint{

@@ -2,12 +2,18 @@ package repo
 
 import (
 	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/odvcencio/graft/pkg/object"
+	"github.com/odvcencio/graft/pkg/remote"
 	"github.com/odvcencio/graft/pkg/tqindex"
 )
 
@@ -424,6 +430,15 @@ func TestFetch_LocalRegistersChunkBackedBlobsFormatV2(t *testing.T) {
 }
 
 func TestFetch_LocalSidecarSemanticSearch(t *testing.T) {
+	verifyFetchSidecarSemanticSearch(t, false)
+}
+
+func TestFetch_HTTPSidecarSemanticSearch(t *testing.T) {
+	verifyFetchSidecarSemanticSearch(t, true)
+}
+
+func verifyFetchSidecarSemanticSearch(t *testing.T, overHTTP bool) {
+	t.Helper()
 	src, commitHash := initRepoWithCommit(t, "oauth.go", []byte(`package app
 
 func VerifyOAuthSignature(token string, key []byte) error {
@@ -447,7 +462,11 @@ func VerifyOAuthSignature(token string, key []byte) error {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := dst.SetRemote("origin", src.RootDir); err != nil {
+	remoteURL := src.RootDir
+	if overHTTP {
+		remoteURL = mockSidecarFetch(t, src, commitHash, true, remote.PackSidecar{Name: name, Data: packed})
+	}
+	if err := dst.SetRemote("origin", remoteURL); err != nil {
 		t.Fatal(err)
 	}
 	result, err := dst.Fetch("origin")
@@ -486,6 +505,162 @@ func VerifyOAuthSignature(token string, key []byte) error {
 	}
 	if got, err := os.ReadFile(dstSidecar); err != nil || !bytes.Equal(got, packed) {
 		t.Fatalf("up-to-date fetch did not restore the missing sidecar, error %v", err)
+	}
+}
+
+const testRepoHTTPBase = "/graft/alice/repo"
+
+type repoHTTPTestTransport struct{ http.Handler }
+
+func (tr repoHTTPTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		defer req.Body.Close()
+	}
+	w := httptest.NewRecorder()
+	tr.ServeHTTP(w, req)
+	return w.Result(), nil
+}
+
+func mockRepoHTTP(t *testing.T, handler http.Handler) string {
+	t.Helper()
+	// These tests exercise the normal client constructor with an in-process HTTP handler.
+	previous := http.DefaultTransport
+	http.DefaultTransport = repoHTTPTestTransport{handler}
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	return "https://orchard.example" + testRepoHTTPBase
+}
+
+func mockSidecarFetch(t *testing.T, src *Repo, head object.Hash, supported bool, sidecar remote.PackSidecar) string {
+	t.Helper()
+	objects, err := remote.CollectObjectsForPush(src.Store, []object.Hash{head}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := remote.EncodePackTransportToBytes(objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+testRepoHTTPBase+"/refs", func(w http.ResponseWriter, _ *http.Request) {
+		if supported {
+			w.Header().Set("Graft-Capabilities", "pack,"+remote.CapGTQVSidecars)
+		} else {
+			w.Header().Set("Graft-Capabilities", "pack")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]map[string]object.Hash{"refs": {"heads/main": head}})
+	})
+	mux.HandleFunc("POST "+testRepoHTTPBase+"/objects/batch", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-graft-pack")
+		_, _ = w.Write(pack)
+	})
+	if supported {
+		mux.HandleFunc("GET "+testRepoHTTPBase+"/sidecars", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]remote.SidecarInfo{{Name: sidecar.Name, Size: int64(len(sidecar.Data))}})
+		})
+		mux.HandleFunc("GET "+testRepoHTTPBase+"/sidecars/"+sidecar.Name, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(sidecar.Data)
+		})
+	}
+	return mockRepoHTTP(t, mux)
+}
+
+func TestFetch_HTTPSidecarCapabilityAndCorruption(t *testing.T) {
+	for _, supported := range []bool{false, true} {
+		name := "legacy server"
+		if supported {
+			name = "corrupt sidecar"
+		}
+		t.Run(name, func(t *testing.T) {
+			dst, src, head := setupRemotePair(t)
+			bad := remote.PackSidecar{Name: "pack-corrupt.gtqv", Data: []byte("invalid GTQV")}
+			if err := dst.SetRemote("origin", mockSidecarFetch(t, src, head, supported, bad)); err != nil {
+				t.Fatal(err)
+			}
+			_, fetchErr := dst.FetchContext(t.Context(), "origin")
+			tracking, refErr := dst.ResolveRef("refs/remotes/origin/heads/main")
+			if supported {
+				if fetchErr == nil || !strings.Contains(fetchErr.Error(), bad.Name) || refErr == nil {
+					t.Fatalf("fetch error = %v, tracking ref = %q (%v), want rejection before updating refs", fetchErr, tracking, refErr)
+				}
+			} else if fetchErr != nil || refErr != nil || tracking != head {
+				t.Fatalf("legacy fetch error = %v, tracking ref = %q (%v), want %q", fetchErr, tracking, refErr, head)
+			}
+			if _, err := os.Stat(filepath.Join(dst.VectorPackDir(), bad.Name)); !os.IsNotExist(err) {
+				t.Fatalf("unexpected sidecar on disk: %v", err)
+			}
+		})
+	}
+}
+
+func TestPush_HTTPTransfersSidecarsAfterRefs(t *testing.T) {
+	src, commit := initRepoWithCommit(t, "hello.go", []byte("package main\nfunc hello() {}\n"), "initial commit")
+	objects, err := remote.CollectObjectsForPush(src.Store, []object.Hash{commit}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, err := src.GC()
+	if err != nil || summary.PackFile == "" {
+		t.Fatalf("GC did not create a pack: %v, %v", summary, err)
+	}
+	name := strings.TrimSuffix(summary.PackFile, ".pack") + ".gtqv"
+	data, err := os.ReadFile(filepath.Join(src.VectorPackDir(), name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	var stored []remote.SidecarInfo
+	failUpload := true
+	server := mockRepoHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		key := req.Method + " " + strings.TrimPrefix(req.URL.Path, testRepoHTTPBase)
+		calls = append(calls, key)
+		w.Header().Set("Graft-Capabilities", remote.CapGTQVSidecars)
+		w.Header().Set("Content-Type", "application/json")
+		switch key {
+		case "GET /refs", "POST /objects":
+			_, _ = io.WriteString(w, "{}")
+		case "POST /refs":
+			_ = json.NewEncoder(w).Encode(map[string]map[string]object.Hash{"updated": {"heads/main": commit}})
+		case "GET /sidecars":
+			_ = json.NewEncoder(w).Encode(append([]remote.SidecarInfo{}, stored...))
+		case "PUT /sidecars/" + name:
+			if failUpload {
+				failUpload = false
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, `{"code":"sidecar_write_failed","error":"could not store GTQV sidecar"}`)
+				return
+			}
+			got, err := io.ReadAll(req.Body)
+			if err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("uploaded sidecar differs: %v", err)
+			}
+			stored = append(stored, remote.SidecarInfo{Name: name, Size: int64(len(got))})
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Fatalf("unexpected request %q", key)
+		}
+	}))
+	client, err := remote.NewClient(server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty := object.Hash("")
+	updates := []remote.RefUpdate{{Name: "heads/main", Old: &empty, New: &commit}}
+	if got, err := src.PushHTTP(t.Context(), client, objects, updates); err == nil || !strings.Contains(err.Error(), "sidecar_write_failed") || got["heads/main"] != commit {
+		t.Fatalf("PushHTTP = %v, %v, want published ref and failed sidecar upload", got, err)
+	}
+	if _, err := src.PushHTTP(t.Context(), client, nil, nil); err != nil {
+		t.Fatalf("retry push: %v", err)
+	}
+	if _, err := src.PushHTTP(t.Context(), client, nil, nil); err != nil {
+		t.Fatalf("up-to-date push: %v", err)
+	}
+	want := []string{"GET /refs", "POST /objects", "POST /refs", "GET /sidecars", "PUT /sidecars/" + name,
+		"GET /sidecars", "PUT /sidecars/" + name, "GET /sidecars"}
+	if !slices.Equal(calls, want) {
+		t.Fatalf("requests = %v, want %v", calls, want)
 	}
 }
 

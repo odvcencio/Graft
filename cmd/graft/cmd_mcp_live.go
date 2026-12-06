@@ -50,6 +50,10 @@ func mcpLiveToolDefs() []mcpTool {
 						"type":        "integer",
 						"description": "polling interval in milliseconds (default: 500, bounded 10..60000)",
 					},
+					"relay_url": map[string]any{
+						"type":        "string",
+						"description": "Orchard repository SSE URL for feed_event updates (defaults to --relay-url)",
+					},
 					"topics": map[string]any{
 						"type":        "array",
 						"description": "notification topics to watch: feed_event, speculative_collision (defaults to both)",
@@ -136,6 +140,12 @@ type mcpFeedEventNotification struct {
 	Event         coord.FeedEvent `json:"event"`
 }
 
+type mcpRelayEventNotification struct {
+	SchemaVersion int              `json:"schemaVersion"`
+	Topic         string           `json:"topic"`
+	Event         coord.RelayEvent `json:"event"`
+}
+
 type mcpSpeculativeCollisionNotification struct {
 	SchemaVersion int                           `json:"schemaVersion"`
 	Topic         string                        `json:"topic"`
@@ -210,9 +220,11 @@ type mcpLiveController struct {
 	repoDir       string
 	daemon        *coordd.Daemon
 	matrix        *coordd.SpeculativeMergeMatrix
-	watcher       *mcpLiveWatcher
-	closed        bool
 	defaultPollMs int
+
+	watcherMu sync.Mutex
+	watcher   *mcpLiveWatcher
+	closed    bool
 }
 
 func newMCPLiveController(s *mcpServer) *mcpLiveController {
@@ -300,26 +312,21 @@ func (s *mcpServer) ensureLiveController() *mcpLiveController {
 }
 
 func (c *mcpLiveController) replaceWatcher(next *mcpLiveWatcher, closing bool) bool {
-	c.mu.Lock()
+	c.watcherMu.Lock()
+	defer c.watcherMu.Unlock()
 	if closing {
 		c.closed = true
 	}
 	if c.closed && next != nil {
-		c.mu.Unlock()
-		next.Stop()
 		return false
 	}
-	previous := c.watcher
+	if c.watcher != nil {
+		c.watcher.Stop()
+	}
+	if next != nil {
+		next.Start(context.Background())
+	}
 	c.watcher = next
-	if previous != nil {
-		previous.cancelPolling()
-	}
-	c.mu.Unlock()
-
-	// The polling loop can acquire c.mu while reading the matrix snapshot.
-	if previous != nil {
-		previous.wg.Wait()
-	}
 	return true
 }
 
@@ -330,7 +337,7 @@ func (s *mcpServer) stopLiveWatcher() {
 	s.ensureLiveController().replaceWatcher(nil, true)
 }
 
-func (s *mcpServer) configureLiveSubscription(enable bool, pollInterval time.Duration, topics []string) (JSONMCPSubscribeOutput, error) {
+func (s *mcpServer) configureLiveSubscription(enable bool, pollInterval time.Duration, topics []string, relayURL string) (JSONMCPSubscribeOutput, error) {
 	ctrl := s.ensureLiveController()
 
 	if !enable {
@@ -346,6 +353,21 @@ func (s *mcpServer) configureLiveSubscription(enable bool, pollInterval time.Dur
 	normalizedTopics, err := normalizeMCPWatchTopics(topics)
 	if err != nil {
 		return JSONMCPSubscribeOutput{}, err
+	}
+	if relayURL == "" {
+		relayURL = s.relayURL
+	}
+	var relay *coord.RelayClient
+	if relayURL != "" {
+		config := coord.RelayConfig{URL: relayURL, HTTPClient: s.relayHTTP}
+		// A tool caller can override the URL. Keep the operator's token bound to its configured endpoint.
+		if relayURL == s.relayURL {
+			config.Token = s.relayToken
+		}
+		relay, err = coord.NewRelayClient(config)
+		if err != nil {
+			return JSONMCPSubscribeOutput{}, err
+		}
 	}
 
 	if pollInterval <= 0 {
@@ -372,8 +394,8 @@ func (s *mcpServer) configureLiveSubscription(enable bool, pollInterval time.Dur
 		Notify:       s.sendNotification,
 		Log:          s.log,
 		SnapshotFn:   ctrl.liveMatrixSnapshot,
+		Relay:        relay,
 	})
-	watcher.Start(context.Background())
 	if !ctrl.replaceWatcher(watcher, false) {
 		return JSONMCPSubscribeOutput{}, fmt.Errorf("live subscription is closed")
 	}
@@ -407,6 +429,7 @@ type mcpLiveWatcherOptions struct {
 	Notify       func(method string, params any) error
 	Log          interface{ Printf(string, ...any) }
 	SnapshotFn   func() (coordd.MatrixSnapshot, bool)
+	Relay        *coord.RelayClient
 }
 
 // mcpLiveWatcher polls sharded coordination feeds (refs/coord/feeds/*) and
@@ -420,6 +443,7 @@ type mcpLiveWatcher struct {
 	notify       func(method string, params any) error
 	logf         func(string, ...any)
 	snapshotFn   func() (coordd.MatrixSnapshot, bool)
+	relay        *coord.RelayClient
 
 	mu           sync.Mutex
 	cancel       context.CancelFunc
@@ -468,13 +492,14 @@ func newMCPLiveWatcher(opts mcpLiveWatcherOptions) *mcpLiveWatcher {
 		notify:       opts.Notify,
 		logf:         logf,
 		snapshotFn:   opts.SnapshotFn,
+		relay:        opts.Relay,
 		lastFeedTips: make(map[string]object.Hash),
 		lastPairSigs: make(map[string]string),
 	}
 }
 
 // Start synchronously captures the baseline state (preventing spurious replays
-// of historical feed events) and spawns the background polling goroutine.
+// of historical feed events) and starts polling and any configured relay.
 func (w *mcpLiveWatcher) Start(parent context.Context) {
 	w.mu.Lock()
 	if w.started {
@@ -492,24 +517,21 @@ func (w *mcpLiveWatcher) Start(parent context.Context) {
 	// after Start() returns is deterministically detected on the next poll.
 	w.captureBaselineLocked()
 
-	w.wg.Add(1)
+	w.wg.Go(func() { w.loop(ctx) })
+	if w.watchFeed && w.relay != nil {
+		w.wg.Go(func() { w.runRelay(ctx) })
+	}
 	w.mu.Unlock()
-
-	go w.loop(ctx)
 }
 
-// Stop cancels the watcher context and blocks until the polling goroutine exits.
+// Stop cancels the watcher context and waits for polling and relay to exit.
 func (w *mcpLiveWatcher) Stop() {
-	w.cancelPolling()
-	w.wg.Wait()
-}
-
-func (w *mcpLiveWatcher) cancelPolling() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.cancel != nil {
 		w.cancel()
 	}
+	w.mu.Unlock()
+	w.wg.Wait()
 }
 
 func (w *mcpLiveWatcher) captureBaselineLocked() {
@@ -530,8 +552,6 @@ func (w *mcpLiveWatcher) captureBaselineLocked() {
 }
 
 func (w *mcpLiveWatcher) loop(ctx context.Context) {
-	defer w.wg.Done()
-
 	ticker := time.NewTicker(w.pollInterval)
 	defer ticker.Stop()
 
@@ -542,6 +562,19 @@ func (w *mcpLiveWatcher) loop(ctx context.Context) {
 		case <-ticker.C:
 			w.pollOnce(ctx)
 		}
+	}
+}
+
+func (w *mcpLiveWatcher) runRelay(ctx context.Context) {
+	err := w.relay.Run(ctx, func(event coord.RelayEvent) error {
+		return w.notify(mcpMethodFeedEvent, mcpRelayEventNotification{
+			SchemaVersion: JSONSchemaVersion,
+			Topic:         mcpTopicFeedEvent,
+			Event:         event,
+		})
+	})
+	if err != nil && ctx.Err() == nil {
+		w.logf("relay notification: %v", err)
 	}
 }
 
@@ -960,7 +993,15 @@ func (s *mcpServer) mcpToolCoordSubscribe(args map[string]any) (any, error) {
 	}
 
 	topics := mcpArgStringSlice(args, "topics")
-	return s.configureLiveSubscription(enable, pollInterval, topics)
+	var relayURL string
+	if raw, ok := args["relay_url"]; ok {
+		value, ok := raw.(string)
+		if !ok {
+			return nil, fmt.Errorf("relay_url must be a string")
+		}
+		relayURL = strings.TrimSpace(value)
+	}
+	return s.configureLiveSubscription(enable, pollInterval, topics, relayURL)
 }
 
 func openMCPCoorddRuntime(ctrl *mcpLiveController) (*repo.Repo, *coord.Coordinator, error) {
