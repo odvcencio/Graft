@@ -96,7 +96,7 @@ func extractTaskTagValues(task *Task, prefix string) []string {
 // exact files and entity keys; whenever a Phase-1 contract task was created,
 // each shard task declares a dependency on it ("depends-on:<contractTaskID>")
 // and starts in "blocked" status so workers land contracts before fanning out.
-func (c *Coordinator) MaterializeDecompositionPlan(ctx context.Context, title string, plan *DecompositionPlan) (*MaterializedDecomposition, error) {
+func (c *Coordinator) MaterializeDecompositionPlan(ctx context.Context, title string, plan *DecompositionPlan) (_ *MaterializedDecomposition, retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -109,6 +109,22 @@ func (c *Coordinator) MaterializeDecompositionPlan(ctx context.Context, title st
 	if plan == nil {
 		return nil, fmt.Errorf("materialize decomposition plan: decomposition plan is nil")
 	}
+
+	var (
+		createdPlanID  string
+		createdTaskIDs []string
+	)
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		for i := len(createdTaskIDs) - 1; i >= 0; i-- {
+			_ = c.DeleteTask(createdTaskIDs[i])
+		}
+		if createdPlanID != "" {
+			_ = c.DeletePlan(createdPlanID)
+		}
+	}()
 
 	planTitle := strings.TrimSpace(title)
 	if planTitle == "" {
@@ -165,6 +181,7 @@ func (c *Coordinator) MaterializeDecompositionPlan(ctx context.Context, title st
 	if err := c.CreatePlan(coordPlan); err != nil {
 		return nil, fmt.Errorf("materialize decomposition plan: create plan: %w", err)
 	}
+	createdPlanID = coordPlan.ID
 
 	res := &MaterializedDecomposition{
 		PlanID:       coordPlan.ID,
@@ -190,6 +207,7 @@ func (c *Coordinator) MaterializeDecompositionPlan(ctx context.Context, title st
 		if err := c.CreateTask(contractTask); err != nil {
 			return nil, fmt.Errorf("materialize decomposition plan: create contract task: %w", err)
 		}
+		createdTaskIDs = append(createdTaskIDs, contractTask.ID)
 		res.ContractTaskID = contractTask.ID
 		res.Tasks = append(res.Tasks, MaterializedTaskSummary{
 			TaskID:          contractTask.ID,
@@ -237,6 +255,7 @@ func (c *Coordinator) MaterializeDecompositionPlan(ctx context.Context, title st
 		if err := c.CreateTask(shardTask); err != nil {
 			return nil, fmt.Errorf("materialize decomposition plan: create shard task %s: %w", shardID, err)
 		}
+		createdTaskIDs = append(createdTaskIDs, shardTask.ID)
 		res.ShardTaskIDs = append(res.ShardTaskIDs, shardTask.ID)
 		res.Tasks = append(res.Tasks, MaterializedTaskSummary{
 			TaskID:          shardTask.ID,

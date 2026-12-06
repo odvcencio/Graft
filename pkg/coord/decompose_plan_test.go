@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -353,4 +354,136 @@ func TestMaterializeDecompositionPlanValidationAndEmpty(t *testing.T) {
 	if p.Title != "Empty repo" || len(p.Steps) != 0 {
 		t.Errorf("unexpected empty plan: %+v", p)
 	}
+}
+
+type cancelAfterNErrChecksCtx struct {
+	context.Context
+	allow int32
+	calls atomic.Int32
+}
+
+func (c *cancelAfterNErrChecksCtx) Err() error {
+	if c.calls.Add(1) > c.allow {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestMaterializeDecompositionPlanRollbackOnPartialFailure(t *testing.T) {
+	c := newTestCoordinator(t)
+
+	// Seed an unrelated pre-existing plan and task that rollback must preserve.
+	existingPlan := &Plan{Title: "Pre-existing plan"}
+	if err := c.CreatePlan(existingPlan); err != nil {
+		t.Fatalf("CreatePlan existing: %v", err)
+	}
+	existingTask := &Task{Title: "Pre-existing task", PlanID: existingPlan.ID}
+	if err := c.CreateTask(existingTask); err != nil {
+		t.Fatalf("CreateTask existing: %v", err)
+	}
+
+	plan := &DecompositionPlan{
+		BudgetTokens:   2000,
+		TotalChunks:    3,
+		ContractCount:  1,
+		ShardCount:     2,
+		IsolationRatio: 1.0,
+		ContractPhase: []ShardChunk{
+			{
+				ID:     "pkg/contracts/types.go::decl:type_declaration::Store",
+				File:   "pkg/contracts/types.go",
+				Name:   "Store",
+				Key:    "decl:type_declaration::Store",
+				Tokens: 40,
+			},
+		},
+		Shards: []WorkShard{
+			{
+				ID:              "shard-1",
+				Index:           0,
+				Files:           []string{"pkg/a/a.go"},
+				EstimatedTokens: 60,
+				Chunks: []ShardChunk{
+					{
+						ID:     "pkg/a/a.go::decl:function_declaration::Alpha",
+						File:   "pkg/a/a.go",
+						Name:   "Alpha",
+						Key:    "decl:function_declaration::Alpha",
+						Tokens: 60,
+					},
+				},
+			},
+			{
+				ID:              "shard-2",
+				Index:           1,
+				Files:           []string{"pkg/b/b.go"},
+				EstimatedTokens: 80,
+				Chunks: []ShardChunk{
+					{
+						ID:     "pkg/b/b.go::decl:function_declaration::Beta",
+						File:   "pkg/b/b.go",
+						Name:   "Beta",
+						Key:    "decl:function_declaration::Beta",
+						Tokens: 80,
+					},
+				},
+			},
+		},
+	}
+
+	// Case 1: Cancel after CreatePlan (before Phase-1 contract task).
+	// Err() checks: 1=entry, 2=before contract task (canceled).
+	t.Run("cancel after plan creation rolls back plan", func(t *testing.T) {
+		ctx := &cancelAfterNErrChecksCtx{Context: context.Background(), allow: 1}
+		mat, err := c.MaterializeDecompositionPlan(ctx, "Should rollback plan", plan)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got mat=%+v err=%v", mat, err)
+		}
+		if mat != nil {
+			t.Fatalf("expected nil result on error, got %+v", mat)
+		}
+
+		plans, err := c.ListPlans()
+		if err != nil {
+			t.Fatalf("ListPlans: %v", err)
+		}
+		if len(plans) != 1 || plans[0].ID != existingPlan.ID {
+			t.Fatalf("expected only pre-existing plan %q after rollback, got %+v", existingPlan.ID, plans)
+		}
+		tasks, err := c.ListTasks()
+		if err != nil {
+			t.Fatalf("ListTasks: %v", err)
+		}
+		if len(tasks) != 1 || tasks[0].ID != existingTask.ID {
+			t.Fatalf("expected only pre-existing task %q after rollback, got %+v", existingTask.ID, tasks)
+		}
+	})
+
+	// Case 2: Cancel mid-Phase-2 after Plan + Contract task + shard-1 task were persisted.
+	// Err() checks: 1=entry, 2=before contract task, 3=before shard-1, 4=before shard-2 (canceled).
+	t.Run("cancel mid-shards rolls back plan, contract task, and created shard tasks", func(t *testing.T) {
+		ctx := &cancelAfterNErrChecksCtx{Context: context.Background(), allow: 3}
+		mat, err := c.MaterializeDecompositionPlan(ctx, "Should rollback all", plan)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got mat=%+v err=%v", mat, err)
+		}
+		if mat != nil {
+			t.Fatalf("expected nil result on error, got %+v", mat)
+		}
+
+		plans, err := c.ListPlans()
+		if err != nil {
+			t.Fatalf("ListPlans: %v", err)
+		}
+		if len(plans) != 1 || plans[0].ID != existingPlan.ID {
+			t.Fatalf("expected only pre-existing plan %q after rollback, got %+v", existingPlan.ID, plans)
+		}
+		tasks, err := c.ListTasks()
+		if err != nil {
+			t.Fatalf("ListTasks: %v", err)
+		}
+		if len(tasks) != 1 || tasks[0].ID != existingTask.ID {
+			t.Fatalf("expected only pre-existing task %q after rollback, got %+v", existingTask.ID, tasks)
+		}
+	})
 }
