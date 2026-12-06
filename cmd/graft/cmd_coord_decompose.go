@@ -15,6 +15,7 @@ import (
 type JSONCoordDecomposeOutput struct {
 	SchemaVersion int `json:"schemaVersion,omitempty"`
 	*coord.DecompositionPlan
+	Materialized *coord.MaterializedDecomposition `json:"materialized,omitempty"`
 }
 
 func newCoordDecomposeCmd(jsonFlag *bool) *cobra.Command {
@@ -24,6 +25,7 @@ func newCoordDecomposeCmd(jsonFlag *bool) *cobra.Command {
 		historyCommits    int
 		pathPrefix        string
 		semanticThreshold float32
+		createPlanTitle   string
 	)
 
 	cmd := &cobra.Command{
@@ -73,11 +75,25 @@ implementation chunks into min-cut bounded-token work shards for Phase 2.`,
 				return fmt.Errorf("decompose: %w", err)
 			}
 
+			var materialized *coord.MaterializedDecomposition
+			if strings.TrimSpace(createPlanTitle) != "" {
+				materialized, err = c.MaterializeDecompositionPlan(ctx, createPlanTitle, plan)
+				if err != nil {
+					return fmt.Errorf("materialize plan: %w", err)
+				}
+			}
+
 			out := cmd.OutOrStdout()
 			if jsonFlag != nil && *jsonFlag {
-				return writeJSON(out, JSONCoordDecomposeOutput{DecompositionPlan: plan})
+				return writeJSON(out, JSONCoordDecomposeOutput{
+					DecompositionPlan: plan,
+					Materialized:      materialized,
+				})
 			}
 			renderDecompositionPlan(out, plan)
+			if materialized != nil {
+				renderMaterializedDecomposition(out, materialized)
+			}
 			return nil
 		},
 	}
@@ -87,6 +103,7 @@ implementation chunks into min-cut bounded-token work shards for Phase 2.`,
 	cmd.Flags().IntVar(&historyCommits, "commits", 50, "number of commits to scan for temporal co-change coupling (0 = disable)")
 	cmd.Flags().StringVar(&pathPrefix, "path", "", "limit decomposition to files under this repo-relative path prefix")
 	cmd.Flags().Float32Var(&semanticThreshold, "semantic-threshold", 0.78, "minimum TurboQuant cosine similarity for semantic edges")
+	cmd.Flags().StringVar(&createPlanTitle, "create-plan", "", "materialize decomposition into a coordination plan and tasks with the given title")
 
 	return cmd
 }
@@ -174,4 +191,31 @@ func formatCouplingEdgeBreakdown(e coord.CouplingEdge) string {
 		parts = append(parts, fmt.Sprintf("hist=%.2f n=%d", e.TemporalWeight, e.CoChangeCount))
 	}
 	return strings.Join(parts, ", ")
+}
+
+func renderMaterializedDecomposition(out io.Writer, mat *coord.MaterializedDecomposition) {
+	if mat == nil {
+		return
+	}
+	fmt.Fprintln(out)
+	fmt.Fprintln(out, "Materialized Coordination Plan")
+	fmt.Fprintln(out, strings.Repeat("-", 48))
+	fmt.Fprintf(out, "Plan ID:       %s (%s)\n", mat.PlanID, mat.Title)
+	if mat.ContractTaskID != "" {
+		fmt.Fprintf(out, "Contract Task: %s\n", mat.ContractTaskID)
+	} else {
+		fmt.Fprintln(out, "Contract Task: (none)")
+	}
+	fmt.Fprintf(out, "Shard Tasks:   %d\n", len(mat.ShardTaskIDs))
+	for _, ts := range mat.Tasks {
+		if ts.Phase != "shard" {
+			continue
+		}
+		deps := ""
+		if len(ts.DependsOn) > 0 {
+			deps = fmt.Sprintf(", depends-on=%s", strings.Join(ts.DependsOn, ","))
+		}
+		fmt.Fprintf(out, "  - %s -> task %s [%s] (%d file(s), %d entity(s), ~%d tok%s)\n",
+			ts.ShardID, ts.TaskID, ts.Status, len(ts.Files), len(ts.EntityKeys), ts.EstimatedTokens, deps)
+	}
 }
