@@ -11,25 +11,32 @@ import (
 
 func newContextCmd() *cobra.Command {
 	var budget int
-	var jsonOutput bool
+	var query string
+	var jsonOutput, semantic bool
 
 	cmd := &cobra.Command{
 		Use:   "context <path::entity>",
-		Short: "Token-budgeted context for an entity: itself, its dependencies, and its dependents",
-		Long: `Assemble a token-budgeted context window for a single entity — the entity
-body, the symbols it depends on, and the entities that depend on it — for
-feeding to an LLM.
+		Short: "Pack ranked code context for an entity into a token budget",
+		Long: `Pack ranked source bodies and signatures into an approximate token budget.
+Rank declarations by their proximity in the Layer 1 call graph and their
+overlap with the task query. Use --semantic to add similarity scores from
+the repository's Tier-0 vector index when available.
 
 The selector is <path::entity>, where entity is either the entity's name or
 its full identity key:
 
   graft context pkg/codegraph/xref.go::BuildXrefIndex
-  graft context pkg/codegraph/xref.go::BuildXrefIndex --budget 1500 --json
+  graft context pkg/codegraph/xref.go::BuildXrefIndex --budget 1500 --query "resolve imports" --semantic --json
 
-Dependency and dependent edges come from graft's Layer 1 multi-language
-codegraph index across 206 tree-sitter grammars.`,
+Use --budget 0 for the legacy target, dependencies, and dependents view.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if budget < 0 {
+				return fmt.Errorf("token budget must be non-negative")
+			}
+			if budget > 0 {
+				return runBudgetedContext(cmd, args[0], budget, query, semantic, jsonOutput)
+			}
 			res, err := buildContext(args[0], budget)
 			if err != nil {
 				return err
@@ -43,9 +50,58 @@ codegraph index across 206 tree-sitter grammars.`,
 		},
 	}
 
-	cmd.Flags().IntVar(&budget, "budget", 2000, "approximate token budget for the assembled context")
+	cmd.Flags().IntVar(&budget, "budget", 2000, "approximate token budget for source text (0 for legacy output)")
+	cmd.Flags().StringVar(&query, "query", "", "task description for ranking")
+	cmd.Flags().BoolVar(&semantic, "semantic", false, "score the task query or target name with the Tier-0 vector index")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "emit JSON instead of text")
 	return cmd
+}
+
+func runBudgetedContext(cmd *cobra.Command, selector string, budget int, query string, semantic, jsonOutput bool) error {
+	r, err := openRepo(".")
+	if err != nil {
+		return err
+	}
+	opts := codegraph.BudgetedContextOptions{
+		Repo: r, Seeds: []string{selector}, BudgetTokens: budget, Query: query,
+	}
+	if semantic {
+		opts.VectorIndex, err = r.OpenVectorIndex()
+		if err != nil {
+			return fmt.Errorf("open vector index: %w", err)
+		}
+	}
+	result, err := codegraph.PackBudgetedContext(opts)
+	if err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	if jsonOutput {
+		// Keep the focus in the versioned target field and include each body once.
+		response := struct {
+			SchemaVersion int                            `json:"schemaVersion"`
+			Target        *codegraph.BudgetedContextItem `json:"target"`
+			codegraph.BudgetedContextResult
+		}{BudgetedContextResult: *result}
+		if len(result.Items) > 0 && result.Items[0].Seed {
+			response.Target = &result.Items[0]
+			response.Items = result.Items[1:]
+		}
+		return writeJSON(out, response)
+	}
+
+	fmt.Fprintf(out, "context: %s\nbudget: %d/%d estimated tokens used, %d omitted\n", selector, result.UsedTokens, result.BudgetTokens, result.Omitted)
+	for _, item := range result.Items {
+		mode := "body"
+		if item.SignatureOnly {
+			mode = "signature"
+		}
+		fmt.Fprintf(out, "\n# %s [%s, %d tokens]\n", item.Name, mode, item.Tokens)
+		fmt.Fprintf(out, "score %.4f (direct %.4f, PPR %.4f, semantic %.4f, lexical %.4f)\n",
+			item.Score, item.Reasons.Direct, item.Reasons.PPR, item.Reasons.Semantic, item.Reasons.Lexical)
+		fmt.Fprintln(out, bodyOrSig(item.ContextSection))
+	}
+	return nil
 }
 
 // buildContext resolves the target entity, derives its dependencies and
