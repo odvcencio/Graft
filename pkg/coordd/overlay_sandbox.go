@@ -432,11 +432,24 @@ func (s *PreparedOverlaySandbox) Cleanup() error {
 	if s.StateRoot == "" {
 		return fmt.Errorf("overlay sandbox: refusing cleanup without state root")
 	}
-	rel, err := filepath.Rel(s.StateRoot, s.AgentDir)
+	agentDir := filepath.Clean(s.AgentDir)
+	stateRoot := filepath.Clean(s.StateRoot)
+	if s.BaseRootDir != "" {
+		baseRoot := filepath.Clean(s.BaseRootDir)
+		if pathsOverlap(baseRoot, agentDir) {
+			return fmt.Errorf("overlay sandbox: refusing cleanup overlapping base root: %s", s.AgentDir)
+		}
+		if realBase, err := filepath.EvalSymlinks(baseRoot); err == nil {
+			if realAgent, err := evalExistingPath(agentDir); err == nil && pathsOverlap(realBase, realAgent) {
+				return fmt.Errorf("overlay sandbox: refusing cleanup overlapping base root: %s", s.AgentDir)
+			}
+		}
+	}
+	rel, err := filepath.Rel(stateRoot, agentDir)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.Contains(rel, string(filepath.Separator)) {
 		return fmt.Errorf("overlay sandbox: refusing cleanup outside state root: %s", s.AgentDir)
 	}
-	return os.RemoveAll(s.AgentDir)
+	return os.RemoveAll(agentDir)
 }
 
 func validateBaseRootDir(raw string) (string, error) {

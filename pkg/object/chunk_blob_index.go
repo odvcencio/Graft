@@ -135,13 +135,72 @@ func (s *Store) LookupChunkBackedBlob(blobHash Hash) (Hash, bool) {
 	return elh, true
 }
 
-// HasChunkBackedBlob reports whether blobHash is backed by a present EntityListObj.
+// HasChunkBackedBlob reports whether blobHash is backed by a present
+// EntityListObj and every referenced EntityObj chunk is stored locally.
 func (s *Store) HasChunkBackedBlob(blobHash Hash) bool {
 	elh, ok := s.LookupChunkBackedBlob(blobHash)
 	if !ok {
 		return false
 	}
-	return s.hasStoredObject(elh)
+	if !s.hasStoredObject(elh) {
+		return false
+	}
+	el, err := s.ReadEntityList(elh)
+	if err != nil || len(el.EntityRefs) == 0 {
+		return false
+	}
+	for _, ref := range el.EntityRefs {
+		if !s.hasStoredObject(ref) {
+			return false
+		}
+	}
+	return true
+}
+
+// TryRegisterChunkBlob verifies that entityListHash is a stored EntityListObj
+// whose EntityRefs are all stored locally and losslessly reconstruct blobHash.
+// When verified, it registers (blobHash -> entityListHash) in chunk_blobs.idx
+// and returns (true, nil). If entityListHash or any referenced chunk is missing
+// or reconstruction does not match blobHash, it returns (false, nil). A non-nil
+// error is returned only when persisting chunk_blobs.idx fails.
+func (s *Store) TryRegisterChunkBlob(blobHash, entityListHash Hash) (bool, error) {
+	if blobHash == "" || entityListHash == "" {
+		return false, nil
+	}
+	if ValidateHash(string(blobHash)) != nil || ValidateHash(string(entityListHash)) != nil {
+		return false, nil
+	}
+	if existing, ok := s.LookupChunkBackedBlob(blobHash); ok && existing == entityListHash && s.HasChunkBackedBlob(blobHash) {
+		return true, nil
+	}
+	if !s.hasStoredObject(entityListHash) {
+		return false, nil
+	}
+	el, err := s.ReadEntityList(entityListHash)
+	if err != nil || len(el.EntityRefs) == 0 {
+		return false, nil
+	}
+	if el.BlobHash != "" && el.BlobHash != blobHash {
+		return false, nil
+	}
+	var buf bytes.Buffer
+	for _, ref := range el.EntityRefs {
+		if !s.hasStoredObject(ref) {
+			return false, nil
+		}
+		ent, err := s.ReadEntity(ref)
+		if err != nil {
+			return false, nil
+		}
+		buf.Write(ent.Body)
+	}
+	if HashObject(TypeBlob, buf.Bytes()) != blobHash {
+		return false, nil
+	}
+	if err := s.RegisterChunkBlob(blobHash, entityListHash); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ChunkBackedBlobCount returns the number of registered chunk-backed blobs.
@@ -155,6 +214,9 @@ func (s *Store) ChunkBackedBlobCount() int {
 }
 
 func (s *Store) hasStoredObject(h Hash) bool {
+	if len(h) < 2 {
+		return false
+	}
 	if _, err := os.Stat(s.objectPath(h)); err == nil {
 		return true
 	}

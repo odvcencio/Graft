@@ -85,8 +85,8 @@ func FetchIntoStoreWithConfig(ctx context.Context, c *Client, store *object.Stor
 
 // FetchIntoStoreShallow is like FetchIntoStoreWithConfig but returns
 // the full FetchResult including shallow boundary information.
-func FetchIntoStoreShallow(ctx context.Context, c *Client, store *object.Store, wants, haves []object.Hash, cfg FetchConfig) (*FetchResult, error) {
-	cfg, err := resolveFetchConfig(cfg)
+func FetchIntoStoreShallow(ctx context.Context, c *Client, store *object.Store, wants, haves []object.Hash, cfg FetchConfig) (res *FetchResult, err error) {
+	cfg, err = resolveFetchConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -96,6 +96,14 @@ func FetchIntoStoreShallow(ctx context.Context, c *Client, store *object.Store, 
 	if len(roots) == 0 {
 		return nil, fmt.Errorf("at least one want hash is required")
 	}
+
+	store.BeginChunkBlobBatch()
+	defer func() {
+		if flushErr := store.EndChunkBlobBatch(); flushErr != nil && err == nil {
+			err = fmt.Errorf("flush chunk blob index: %w", flushErr)
+		}
+	}()
+	tracker := newChunkBlobTracker()
 
 	// Build shallow fetch options from config.
 	var shallowOpts *ShallowFetchOpts
@@ -152,11 +160,17 @@ func FetchIntoStoreShallow(ctx context.Context, c *Client, store *object.Store, 
 			if err != nil {
 				return nil, err
 			}
+			if err := tracker.observe(store, obj.Type, obj.Hash, obj.Data); err != nil {
+				return nil, err
+			}
 			written += n
 			if n > 0 {
 				newInRound++
 			}
 			knownHaves, knownHaveSet = appendKnownHave(knownHaves, knownHaveSet, obj.Hash)
+		}
+		if err := tracker.flushRemaining(store); err != nil {
+			return nil, err
 		}
 
 		if !truncated {
@@ -177,17 +191,21 @@ func FetchIntoStoreShallow(ctx context.Context, c *Client, store *object.Store, 
 	// For shallow clones, stop at shallow boundaries instead of fetching the
 	// complete reachable graph. For full clones, run normal closure.
 	if isShallow && resultShallow.Len() > 0 {
-		n, err := ensureGraphClosureShallow(ctx, c, store, roots, resultShallow)
+		n, err := ensureGraphClosureShallow(ctx, c, store, roots, resultShallow, tracker)
 		if err != nil {
 			return nil, err
 		}
 		written += n
 	} else {
-		n, err := ensureGraphClosure(ctx, c, store, roots)
+		n, err := ensureGraphClosure(ctx, c, store, roots, tracker)
 		if err != nil {
 			return nil, err
 		}
 		written += n
+	}
+
+	if err := tracker.flushRemaining(store); err != nil {
+		return nil, err
 	}
 
 	return &FetchResult{Written: written, ShallowState: resultShallow}, nil
@@ -378,7 +396,7 @@ func ReachableSet(store *object.Store, roots []object.Hash) (map[object.Hash]str
 // ensureGraphClosureShallow walks the object graph from roots and fetches
 // any missing objects, but stops at shallow boundaries instead of trying
 // to fetch parent commits beyond the shallow depth.
-func ensureGraphClosureShallow(ctx context.Context, c *Client, store *object.Store, roots []object.Hash, shallow *ShallowState) (int, error) {
+func ensureGraphClosureShallow(ctx context.Context, c *Client, store *object.Store, roots []object.Hash, shallow *ShallowState, tracker *chunkBlobTracker) (int, error) {
 	written := 0
 	seen := make(map[object.Hash]struct{}, len(roots))
 	stack := make([]object.Hash, 0, len(roots))
@@ -408,6 +426,11 @@ func ensureGraphClosureShallow(ctx context.Context, c *Client, store *object.Sto
 			if err != nil {
 				return written, err
 			}
+			if tracker != nil {
+				if err := tracker.observe(store, obj.Type, obj.Hash, obj.Data); err != nil {
+					return written, err
+				}
+			}
 			written += n
 		}
 
@@ -418,6 +441,11 @@ func ensureGraphClosureShallow(ctx context.Context, c *Client, store *object.Sto
 				continue
 			}
 			return written, fmt.Errorf("read object %s: %w", h, err)
+		}
+		if tracker != nil && objType == object.TypeEntityList {
+			if err := tracker.observe(store, objType, h, data); err != nil {
+				return written, err
+			}
 		}
 
 		refs, err := referencedHashes(objType, data)
@@ -449,7 +477,7 @@ func ensureGraphClosureShallow(ctx context.Context, c *Client, store *object.Sto
 	return written, nil
 }
 
-func ensureGraphClosure(ctx context.Context, c *Client, store *object.Store, roots []object.Hash) (int, error) {
+func ensureGraphClosure(ctx context.Context, c *Client, store *object.Store, roots []object.Hash, tracker *chunkBlobTracker) (int, error) {
 	written := 0
 	seen := make(map[object.Hash]struct{}, len(roots))
 	stack := make([]object.Hash, 0, len(roots))
@@ -475,6 +503,11 @@ func ensureGraphClosure(ctx context.Context, c *Client, store *object.Store, roo
 			if err != nil {
 				return written, err
 			}
+			if tracker != nil {
+				if err := tracker.observe(store, obj.Type, obj.Hash, obj.Data); err != nil {
+					return written, err
+				}
+			}
 			written += n
 		}
 
@@ -486,6 +519,11 @@ func ensureGraphClosure(ctx context.Context, c *Client, store *object.Store, roo
 		objType, data, err := store.Read(h)
 		if err != nil {
 			return written, fmt.Errorf("read object %s: %w", h, err)
+		}
+		if tracker != nil && objType == object.TypeEntityList {
+			if err := tracker.observe(store, objType, h, data); err != nil {
+				return written, err
+			}
 		}
 		refs, err := referencedHashes(objType, data)
 		if err != nil {
@@ -516,10 +554,100 @@ func writeVerifiedObject(store *object.Store, obj ObjectRecord) (int, error) {
 	if writtenHash != obj.Hash {
 		return 0, fmt.Errorf("object write mismatch: expected %s, wrote %s", obj.Hash, writtenHash)
 	}
+	if obj.Type == object.TypeEntityList {
+		if el, parseErr := object.UnmarshalEntityList(obj.Data); parseErr == nil && el.BlobHash != "" {
+			if _, regErr := store.TryRegisterChunkBlob(el.BlobHash, writtenHash); regErr != nil {
+				return 0, regErr
+			}
+		}
+	}
 	if alreadyPresent {
 		return 0, nil
 	}
 	return 1, nil
+}
+
+type pendingChunkBlob struct {
+	blobHash  object.Hash
+	remaining int
+}
+
+type chunkBlobTracker struct {
+	entries   map[object.Hash]*pendingChunkBlob
+	waitingOn map[object.Hash][]object.Hash
+}
+
+func newChunkBlobTracker() *chunkBlobTracker {
+	return &chunkBlobTracker{
+		entries:   make(map[object.Hash]*pendingChunkBlob),
+		waitingOn: make(map[object.Hash][]object.Hash),
+	}
+}
+
+func (t *chunkBlobTracker) observe(store *object.Store, objType object.ObjectType, h object.Hash, data []byte) error {
+	switch objType {
+	case object.TypeEntityList:
+		el, err := object.UnmarshalEntityList(data)
+		if err != nil || el.BlobHash == "" || len(el.EntityRefs) == 0 {
+			return nil
+		}
+		if store.HasChunkBackedBlob(el.BlobHash) {
+			return nil
+		}
+		if _, exists := t.entries[h]; exists {
+			return nil
+		}
+		missing := make(map[object.Hash]struct{})
+		for _, ref := range el.EntityRefs {
+			if !store.Has(ref) {
+				missing[ref] = struct{}{}
+			}
+		}
+		if len(missing) == 0 {
+			_, err := store.TryRegisterChunkBlob(el.BlobHash, h)
+			return err
+		}
+		t.entries[h] = &pendingChunkBlob{
+			blobHash:  el.BlobHash,
+			remaining: len(missing),
+		}
+		for ref := range missing {
+			t.waitingOn[ref] = append(t.waitingOn[ref], h)
+		}
+	case object.TypeEntity:
+		elHashes := t.waitingOn[h]
+		if len(elHashes) == 0 {
+			return nil
+		}
+		delete(t.waitingOn, h)
+		for _, elh := range elHashes {
+			p, ok := t.entries[elh]
+			if !ok {
+				continue
+			}
+			p.remaining--
+			if p.remaining <= 0 {
+				delete(t.entries, elh)
+				if _, err := store.TryRegisterChunkBlob(p.blobHash, elh); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (t *chunkBlobTracker) flushRemaining(store *object.Store) error {
+	for elh, p := range t.entries {
+		ok, err := store.TryRegisterChunkBlob(p.blobHash, elh)
+		if err != nil {
+			return err
+		}
+		if ok {
+			delete(t.entries, elh)
+		}
+	}
+	return nil
 }
 
 func referencedHashes(objType object.ObjectType, data []byte) ([]object.Hash, error) {

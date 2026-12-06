@@ -76,6 +76,7 @@ func newRootCmd() *cobra.Command {
 	root.AddCommand(newCleanCmd())
 	root.AddCommand(newGrepCmd())
 	root.AddCommand(newContextCmd())
+	root.AddCommand(newVectorsCmd())
 	root.AddCommand(newShortlogCmd())
 	root.AddCommand(newWorkflowsCmd())
 	root.AddCommand(newArchiveCmd())

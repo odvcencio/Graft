@@ -28,11 +28,13 @@ type FileMergeReport struct {
 
 // MergeReport is the overall result of a repository-level merge.
 type MergeReport struct {
-	Files          []FileMergeReport
-	HasConflicts   bool
-	TotalConflicts int
-	MergeCommit    object.Hash // set if auto-committed (clean merge)
-	IsFastForward  bool        // true if fast-forward (no merge commit created)
+	Files              []FileMergeReport
+	HasConflicts       bool
+	TotalConflicts     int
+	MergeCommit        object.Hash // set if auto-committed (clean merge)
+	IsFastForward      bool        // true if fast-forward (no merge commit created)
+	CrossFileMoves     []CrossFileMoveResolution
+	SemanticDuplicates []SemanticDuplicateAdvisory
 }
 
 type mergeConflictState struct {
@@ -532,6 +534,7 @@ func (r *Repo) buildMergeReport(branchName string) (*mergeReportInput, error) {
 	}
 
 	// Base tree may be empty if this is the first merge (no common ancestor).
+	var baseTreeHash object.Hash
 	var baseFiles []TreeFileEntry
 	var baseModules []TreeModuleEntry
 	if baseHash != "" {
@@ -539,6 +542,7 @@ func (r *Repo) buildMergeReport(branchName string) (*mergeReportInput, error) {
 		if err != nil {
 			return nil, fmt.Errorf("merge: read base commit: %w", err)
 		}
+		baseTreeHash = baseCommit.TreeHash
 		baseFiles, baseModules, err = r.FlattenTreeWithModules(baseCommit.TreeHash)
 		if err != nil {
 			return nil, fmt.Errorf("merge: flatten base tree: %w", err)
@@ -550,22 +554,48 @@ func (r *Repo) buildMergeReport(branchName string) (*mergeReportInput, error) {
 	oursMap := indexByPath(oursFiles)
 	theirsMap := indexByPath(theirsFiles)
 
-	// 5. Process each file via the shared three-way merge helper.
-	mergeResult, err := r.threeWayTreeMerge(baseMap, oursMap, theirsMap)
-	if err != nil {
-		return nil, fmt.Errorf("merge: %w", err)
+	// 5. Run whole-tree structural merge (including cross-file move+edit
+	// resolution and semantic-duplicate advisories) when a base tree exists,
+	// falling back to threeWayTreeMerge for unrelated histories without a base.
+	var mergeResult *ThreeWayMergeResult
+	var crossFileMoves []CrossFileMoveResolution
+	var semanticDuplicates []SemanticDuplicateAdvisory
+	if baseTreeHash != "" && headCommit.TreeHash != "" && branchCommit.TreeHash != "" {
+		treeMergeResult, err := r.MergeTrees(baseTreeHash, headCommit.TreeHash, branchCommit.TreeHash)
+		if err != nil {
+			return nil, fmt.Errorf("merge: %w", err)
+		}
+		mergeResult = treeMergeResult.ThreeWayMergeResult
+		crossFileMoves = treeMergeResult.CrossFileMoves
+		semanticDuplicates = treeMergeResult.SemanticDuplicates
+	} else {
+		var err error
+		mergeResult, err = r.threeWayTreeMerge(baseMap, oursMap, theirsMap)
+		if err != nil {
+			return nil, fmt.Errorf("merge: %w", err)
+		}
 	}
 
 	// Build the MergeReport and collect data for applying.
 	report := &MergeReport{
-		HasConflicts:   mergeResult.HasConflicts,
-		TotalConflicts: mergeResult.TotalConflicts,
+		HasConflicts:       mergeResult.HasConflicts,
+		TotalConflicts:     mergeResult.TotalConflicts,
+		CrossFileMoves:     crossFileMoves,
+		SemanticDuplicates: semanticDuplicates,
 	}
 
 	var conflictedFiles []mergeConflictState
 	var deletedPaths []string
 
-	for _, f := range mergeResult.Files {
+	for i := range mergeResult.Files {
+		f := &mergeResult.Files[i]
+		if f.Status != "unchanged" && f.Status != "deleted" && f.Mode == "" {
+			if ours, ok := oursMap[f.Path]; ok && ours.Mode != "" {
+				f.Mode = normalizeFileMode(ours.Mode)
+			} else if theirs, ok := theirsMap[f.Path]; ok && theirs.Mode != "" {
+				f.Mode = normalizeFileMode(theirs.Mode)
+			}
+		}
 		switch f.Status {
 		case "unchanged":
 			// No action needed; file didn't change relative to ours.

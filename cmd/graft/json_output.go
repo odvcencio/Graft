@@ -781,16 +781,18 @@ type JSONReflogEntityChange struct {
 
 // JSONMergeOutput is the top-level JSON output for "graft merge --json".
 type JSONMergeOutput struct {
-	SchemaVersion  int             `json:"schemaVersion,omitempty"`
-	Action         string          `json:"action"` // "merge", "abort", "preview"
-	Source         string          `json:"source,omitempty"`
-	Target         string          `json:"target,omitempty"`
-	IsFastForward  bool            `json:"isFastForward"`
-	HasConflicts   bool            `json:"hasConflicts"`
-	TotalConflicts int             `json:"totalConflicts"`
-	MergeCommit    string          `json:"mergeCommit,omitempty"`
-	Files          []JSONMergeFile `json:"files,omitempty"`
-	Message        string          `json:"message,omitempty"`
+	SchemaVersion      int                              `json:"schemaVersion,omitempty"`
+	Action             string                           `json:"action"` // "merge", "abort", "preview"
+	Source             string                           `json:"source,omitempty"`
+	Target             string                           `json:"target,omitempty"`
+	IsFastForward      bool                             `json:"isFastForward"`
+	HasConflicts       bool                             `json:"hasConflicts"`
+	TotalConflicts     int                              `json:"totalConflicts"`
+	MergeCommit        string                           `json:"mergeCommit,omitempty"`
+	Files              []JSONMergeFile                  `json:"files,omitempty"`
+	CrossFileMoves     []repo.CrossFileMoveResolution   `json:"cross_file_moves,omitempty"`
+	SemanticDuplicates []repo.SemanticDuplicateAdvisory `json:"semantic_duplicates,omitempty"`
+	Message            string                           `json:"message,omitempty"`
 }
 
 // JSONMergeFile represents the merge status of a single file.

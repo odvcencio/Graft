@@ -65,11 +65,13 @@ func TestLayer1NeverImportsLayer2Coord(t *testing.T) {
 		}
 	}
 
-	// Also verify pure VCS CLI code-intel & context entrypoints do not import pkg/coord.
+	// Also verify pure VCS CLI code-intel, semantic & context entrypoints do not import pkg/coord.
 	pureVCSCLIFiles := []string{
 		"cmd/graft/cmd_context.go",
 		"cmd/graft/cmd_mcp_codeintel.go",
+		"cmd/graft/cmd_mcp_semantic.go",
 		"cmd/graft/cmd_migrate.go",
+		"cmd/graft/cmd_vectors.go",
 	}
 	for _, relFile := range pureVCSCLIFiles {
 		absFile := filepath.Join(repoRoot, filepath.FromSlash(relFile))

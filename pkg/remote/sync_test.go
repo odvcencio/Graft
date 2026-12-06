@@ -626,3 +626,144 @@ func TestFetchIntoStoreWithPackTransport(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteVerifiedObjectRegistersChunkBackedBlob(t *testing.T) {
+	root := t.TempDir()
+	store := object.NewStore(root)
+
+	part1 := []byte("package demo\n\n")
+	part2 := []byte("func Add(a, b int) int { return a + b }\n")
+	full := append(append([]byte(nil), part1...), part2...)
+
+	e1Data := object.MarshalEntity(&object.EntityObj{Kind: "interstitial", Body: part1})
+	e1Hash := object.HashObject(object.TypeEntity, e1Data)
+	e2Data := object.MarshalEntity(&object.EntityObj{Kind: "declaration", Name: "Add", Body: part2})
+	e2Hash := object.HashObject(object.TypeEntity, e2Data)
+
+	blobHash := object.HashObject(object.TypeBlob, full)
+	elData := object.MarshalEntityList(&object.EntityListObj{
+		Language:   "go",
+		Path:       "add.go",
+		BlobHash:   blobHash,
+		EntityRefs: []object.Hash{e1Hash, e2Hash},
+	})
+	elHash := object.HashObject(object.TypeEntityList, elData)
+
+	if _, err := writeVerifiedObject(store, ObjectRecord{Hash: e1Hash, Type: object.TypeEntity, Data: e1Data}); err != nil {
+		t.Fatalf("write e1: %v", err)
+	}
+	if _, err := writeVerifiedObject(store, ObjectRecord{Hash: e2Hash, Type: object.TypeEntity, Data: e2Data}); err != nil {
+		t.Fatalf("write e2: %v", err)
+	}
+	if _, err := writeVerifiedObject(store, ObjectRecord{Hash: elHash, Type: object.TypeEntityList, Data: elData}); err != nil {
+		t.Fatalf("write el: %v", err)
+	}
+
+	reopened := object.NewStore(root)
+	if !reopened.HasChunkBackedBlob(blobHash) {
+		t.Fatalf("expected writeVerifiedObject to register chunk-backed blob %s", blobHash)
+	}
+	got, err := reopened.ReadBlob(blobHash)
+	if err != nil {
+		t.Fatalf("ReadBlob: %v", err)
+	}
+	if string(got.Data) != string(full) {
+		t.Fatalf("ReadBlob = %q, want %q", got.Data, full)
+	}
+}
+
+func TestFetchIntoStoreRegistersChunkBackedBlobsV2(t *testing.T) {
+	part1 := []byte("package demo\n\n")
+	part2 := []byte("func Mul(a, b int) int { return a * b }\n")
+	full := append(append([]byte(nil), part1...), part2...)
+
+	e1Data := object.MarshalEntity(&object.EntityObj{Kind: "interstitial", Body: part1})
+	e1Hash := object.HashObject(object.TypeEntity, e1Data)
+	e2Data := object.MarshalEntity(&object.EntityObj{Kind: "declaration", Name: "Mul", Body: part2})
+	e2Hash := object.HashObject(object.TypeEntity, e2Data)
+
+	blobHash := object.HashObject(object.TypeBlob, full)
+	elData := object.MarshalEntityList(&object.EntityListObj{
+		Language:   "go",
+		Path:       "mul.go",
+		BlobHash:   blobHash,
+		EntityRefs: []object.Hash{e1Hash, e2Hash},
+	})
+	elHash := object.HashObject(object.TypeEntityList, elData)
+
+	treeData := object.MarshalTree(&object.TreeObj{
+		Entries: []object.TreeEntry{{
+			Name:           "mul.go",
+			Mode:           object.TreeModeFile,
+			BlobHash:       blobHash,
+			EntityListHash: elHash,
+		}},
+	})
+	treeHash := object.HashObject(object.TypeTree, treeData)
+
+	commitData := object.MarshalCommit(&object.CommitObj{
+		TreeHash:  treeHash,
+		Author:    "Alice <alice@example.com>",
+		Timestamp: 1700000000,
+		Message:   "v2 commit",
+	})
+	commitHash := object.HashObject(object.TypeCommit, commitData)
+
+	// Pack intentionally sends EntityListObj BEFORE EntityObj chunks and omits
+	// the raw TypeBlob so the client must register chunk-backed blobs via the
+	// deferred chunk tracker and skip fetching the redundant raw blob.
+	records := []ObjectRecord{
+		{Hash: commitHash, Type: object.TypeCommit, Data: commitData},
+		{Hash: treeHash, Type: object.TypeTree, Data: treeData},
+		{Hash: elHash, Type: object.TypeEntityList, Data: elData},
+		{Hash: e1Hash, Type: object.TypeEntity, Data: e1Data},
+		{Hash: e2Hash, Type: object.TypeEntity, Data: e2Data},
+	}
+	packBytes, err := EncodePackTransportToBytes(records)
+	if err != nil {
+		t.Fatalf("EncodePackTransportToBytes: %v", err)
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/graft/alice/repo/objects/batch":
+			w.Header().Set("Content-Type", "application/x-graft-pack")
+			_, _ = w.Write(packBytes)
+			return
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/graft/alice/repo/objects/"):
+			// Must NOT request raw TypeBlob since chunk-backed registration already covers blobHash.
+			http.Error(w, "unexpected object fetch", http.StatusNotFound)
+			return
+		default:
+			http.Error(w, "not found", http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	client, err := NewClient(ts.URL + "/graft/alice/repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	localRoot := t.TempDir()
+	localStore := object.NewStore(localRoot)
+
+	written, err := FetchIntoStore(context.Background(), client, localStore, []object.Hash{commitHash}, nil)
+	if err != nil {
+		t.Fatalf("FetchIntoStore: %v", err)
+	}
+	if written != 5 {
+		t.Fatalf("written = %d, want 5", written)
+	}
+
+	reopened := object.NewStore(localRoot)
+	if !reopened.HasChunkBackedBlob(blobHash) {
+		t.Fatalf("expected fetched blob %s to be registered as chunk-backed", blobHash)
+	}
+	got, err := reopened.ReadBlob(blobHash)
+	if err != nil {
+		t.Fatalf("ReadBlob: %v", err)
+	}
+	if string(got.Data) != string(full) {
+		t.Fatalf("ReadBlob = %q, want %q", got.Data, full)
+	}
+}

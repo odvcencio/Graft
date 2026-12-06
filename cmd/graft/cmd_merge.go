@@ -125,6 +125,7 @@ func newMergeCmd() *cobra.Command {
 			for _, f := range report.Files {
 				printFileReport(out, f)
 			}
+			printWholeTreeMergeSummary(out, report)
 
 			if report.HasConflicts {
 				fmt.Fprintf(out, "merge completed with %d conflict", report.TotalConflicts)
@@ -175,6 +176,7 @@ func runMergePreview(r *repo.Repo, out io.Writer, branchName, current string) er
 	for _, f := range report.Files {
 		printFileReport(out, f)
 	}
+	printWholeTreeMergeSummary(out, report)
 
 	if report.HasConflicts {
 		fmt.Fprintf(out, "merge would produce %d conflict", report.TotalConflicts)
@@ -216,6 +218,32 @@ func printFileReport(out io.Writer, f repo.FileMergeReport) {
 	}
 }
 
+func printWholeTreeMergeSummary(out io.Writer, report *repo.MergeReport) {
+	if report == nil {
+		return
+	}
+	for _, mv := range report.CrossFileMoves {
+		status := "resolved"
+		if mv.HasConflict {
+			status = "conflict"
+		}
+		fmt.Fprintf(out, "  move: %s (%s -> %s, moved by %s, %s, %s)\n",
+			mv.Name, mv.FromPath, mv.ToPath, mv.MovedBy, mv.MatchTier, status)
+	}
+	for _, dup := range report.SemanticDuplicates {
+		msg := dup.AdvisoryMessage
+		if msg == "" {
+			msg = fmt.Sprintf("possible duplicate addition: %s::%s and %s::%s (TQ cosine %.2f)",
+				dup.OursPath, dup.OursName, dup.TheirsPath, dup.TheirsName, dup.CosineSim)
+		}
+		code := dup.Code
+		if code == "" {
+			code = "semantic-duplicate-candidate"
+		}
+		fmt.Fprintf(out, "  advisory: [%s] %s\n", code, msg)
+	}
+}
+
 // humanConflictType returns a human-readable label for a conflict type string.
 // Conflict type values are defined as merge.ConflictTypeBothModified and
 // merge.ConflictTypeDeleteVsModify in pkg/merge/match.go.
@@ -235,14 +263,16 @@ func humanConflictType(ct string) string {
 // mergeReportToJSON converts a MergeReport to JSON output.
 func mergeReportToJSON(cmd *cobra.Command, report *repo.MergeReport, action, source, target string) error {
 	result := JSONMergeOutput{
-		Action:         action,
-		Source:         source,
-		Target:         target,
-		IsFastForward:  report.IsFastForward,
-		HasConflicts:   report.HasConflicts,
-		TotalConflicts: report.TotalConflicts,
-		MergeCommit:    string(report.MergeCommit),
-		Files:          make([]JSONMergeFile, 0),
+		Action:             action,
+		Source:             source,
+		Target:             target,
+		IsFastForward:      report.IsFastForward,
+		HasConflicts:       report.HasConflicts,
+		TotalConflicts:     report.TotalConflicts,
+		MergeCommit:        string(report.MergeCommit),
+		Files:              make([]JSONMergeFile, 0),
+		CrossFileMoves:     report.CrossFileMoves,
+		SemanticDuplicates: report.SemanticDuplicates,
 	}
 
 	for _, f := range report.Files {
