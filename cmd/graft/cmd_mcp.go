@@ -39,6 +39,7 @@ func newMCPCmd() *cobra.Command {
 
 func newMCPServeCmd() *cobra.Command {
 	var withCodeintel bool
+	var watch bool
 
 	cmd := &cobra.Command{
 		Use:   "serve",
@@ -48,11 +49,13 @@ Exposes graft coordination tools for AI agent integration.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			server := newMCPServer(os.Stdin, os.Stdout, os.Stderr)
 			server.withCodeintel = withCodeintel
+			server.watch = watch
 			return server.run()
 		},
 	}
 
 	cmd.Flags().BoolVar(&withCodeintel, "with-codeintel", false, "enable tree-sitter code intelligence tools (entities, symbols, references, exports, callers)")
+	cmd.Flags().BoolVar(&watch, "watch", false, "enable live JSON-RPC push notifications for sharded coord feeds and speculative merge collisions")
 	return cmd
 }
 
@@ -70,6 +73,12 @@ type mcpRPCResponse struct {
 	ID      json.RawMessage `json:"id,omitempty"`
 	Result  any             `json:"result,omitempty"`
 	Error   *mcpRPCError    `json:"error,omitempty"`
+}
+
+type mcpRPCNotification struct {
+	JSONRPC string `json:"jsonrpc"`
+	Method  string `json:"method"`
+	Params  any    `json:"params,omitempty"`
 }
 
 type mcpRPCError struct {
@@ -159,18 +168,28 @@ type mcpServer struct {
 	log           *log.Logger
 	outMu         sync.Mutex
 	withCodeintel bool
+	watch         bool
 	activity      *mcpActivityAccumulator
+	live          *mcpLiveController
 }
 
 func newMCPServer(in io.Reader, out io.Writer, logOut io.Writer) *mcpServer {
-	return &mcpServer{
+	s := &mcpServer{
 		reader: bufio.NewReader(in),
 		writer: out,
 		log:    log.New(logOut, "graft-mcp: ", log.LstdFlags),
 	}
+	s.live = newMCPLiveController(s)
+	return s
 }
 
 func (s *mcpServer) run() error {
+	defer s.stopLiveWatcher()
+	if s.watch {
+		if _, err := s.configureLiveSubscription(true, 0, nil); err != nil && s.log != nil {
+			s.log.Printf("watch startup warning: %v", err)
+		}
+	}
 	for {
 		payload, err := mcpReadFramedMessage(s.reader)
 		if err != nil {
@@ -240,6 +259,7 @@ func (s *mcpServer) handleRequest(request mcpRPCRequest) (any, *mcpRPCError) {
 		tools = append(tools, mcpPlanToolDefs()...)
 		tools = append(tools, mcpTaskToolDefs()...)
 		tools = append(tools, mcpSliceToolDefs()...)
+		tools = append(tools, mcpLiveToolDefs()...)
 		if s.withCodeintel {
 			tools = append(tools, mcpCodeintelToolDefs()...)
 			tools = append(tools, mcpSemanticToolDefs()...)
@@ -277,7 +297,15 @@ func (s *mcpServer) handleRequest(request mcpRPCRequest) (any, *mcpRPCError) {
 		}
 
 		started := time.Now()
-		result, err := mcpDispatchAll(s.withCodeintel, params.Name, params.Arguments)
+		var (
+			result any
+			err    error
+		)
+		if handled, liveRes, liveErr := s.dispatchLiveTool(params.Name, params.Arguments); handled {
+			result, err = liveRes, liveErr
+		} else {
+			result, err = mcpDispatchAll(s.withCodeintel, params.Name, params.Arguments)
+		}
 		durationMs := time.Since(started).Milliseconds()
 
 		// Record tool call in accumulator.
@@ -362,6 +390,21 @@ func (s *mcpServer) sendError(id json.RawMessage, code int, message string) erro
 
 func (s *mcpServer) sendResponse(response mcpRPCResponse) error {
 	payload, err := json.Marshal(response)
+	if err != nil {
+		return err
+	}
+	return s.writeFramed(payload)
+}
+
+func (s *mcpServer) sendNotification(method string, params any) error {
+	if strings.TrimSpace(method) == "" {
+		return fmt.Errorf("notification method is required")
+	}
+	payload, err := json.Marshal(mcpRPCNotification{
+		JSONRPC: "2.0",
+		Method:  method,
+		Params:  params,
+	})
 	if err != nil {
 		return err
 	}
@@ -638,6 +681,8 @@ func mcpDispatchAll(withCodeintel bool, name string, args map[string]any) (any, 
 		return mcpDispatchSpawnTool(name, args)
 	case strings.HasPrefix(name, "graft_slice_"):
 		return mcpDispatchSliceTool(name, args)
+	case strings.HasPrefix(name, "graft_coordd_"):
+		return mcpDispatchCoorddTool(name, args)
 	case strings.HasPrefix(name, "graft_ci_semantic_"):
 		if !withCodeintel {
 			return nil, fmt.Errorf("unknown tool %q (code intelligence tools require --with-codeintel)", name)
