@@ -457,6 +457,20 @@ func mcpToolDefs() []mcpTool {
 			InputSchema: mcpSchema{}.toMap(),
 		},
 		{
+			Name:        "graft_coord_claim",
+			Description: "Acquire an entity claim lease (editing, watching, body_edit, or signature_edit) with TurboQuant intent collision radar and 1-hop caller impact detection.",
+			InputSchema: mcpSchema{
+				Properties: map[string]mcpProperty{
+					"entity_key":              {Type: "string", Description: "entity key to claim (required)"},
+					"file":                    {Type: "string", Description: "file path for the entity (auto-resolved if omitted)"},
+					"mode":                    {Type: "string", Description: "claim mode: editing, watching, body_edit, or signature_edit (default: editing)"},
+					"intent":                  {Type: "string", Description: "semantic intent description for TurboQuant collision radar"},
+					"expected_signature_hash": {Type: "string", Description: "expected AST signature hash for body_edit invariance (auto-resolved if omitted)"},
+				},
+				Required: []string{"entity_key"},
+			}.toMap(),
+		},
+		{
 			Name:        "graft_coord_claims",
 			Description: "List all active entity claims with agent, mode, and file info.",
 			InputSchema: mcpSchema{
@@ -579,6 +593,8 @@ func mcpDispatchTool(name string, args map[string]any) (any, error) {
 		return mcpToolCoordStatus(args)
 	case "graft_coord_agents":
 		return mcpToolCoordAgents(args)
+	case "graft_coord_claim":
+		return mcpToolCoordClaim(args)
 	case "graft_coord_claims":
 		return mcpToolCoordClaims(args)
 	case "graft_coord_feed":
@@ -1344,6 +1360,49 @@ func mcpToolCoordGraph(_ map[string]any) (any, error) {
 		Workspaces:    cfg.Workspaces,
 		Edges:         edges,
 	}, nil
+}
+
+func mcpToolCoordClaim(args map[string]any) (any, error) {
+	entityKey := strings.TrimSpace(mcpArgString(args, "entity_key"))
+	if entityKey == "" {
+		return nil, fmt.Errorf("entity_key is required")
+	}
+
+	mode, err := validateCoordClaimMode(mcpArgString(args, "mode"))
+	if err != nil {
+		return nil, err
+	}
+
+	c, r, err := openCoordinator()
+	if err != nil {
+		return nil, err
+	}
+
+	activeID := readActiveAgentID(r)
+	if activeID == "" {
+		return nil, fmt.Errorf("no active coordination session; use graft_workon first")
+	}
+	c.AgentID = activeID
+
+	filePath := strings.TrimSpace(mcpArgString(args, "file"))
+	if filePath == "" {
+		filePath = c.ResolveEntityFile(entityKey)
+	}
+
+	req := coord.ClaimRequest{
+		EntityKey:             entityKey,
+		File:                  filePath,
+		Mode:                  mode,
+		Intent:                strings.TrimSpace(mcpArgString(args, "intent")),
+		ExpectedSignatureHash: strings.TrimSpace(mcpArgString(args, "expected_signature_hash")),
+	}
+
+	report, err := c.AcquireClaimWithReport(activeID, req)
+	if err != nil {
+		return nil, fmt.Errorf("claim: %w", err)
+	}
+
+	return coordClaimReportToJSON(c, activeID, req, report), nil
 }
 
 func mcpToolCoordWatch(args map[string]any) (any, error) {

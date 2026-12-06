@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -34,6 +35,7 @@ func newCoordCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&allWorkspaces, "all", false, "aggregate dashboard across all registered workspaces")
 
 	cmd.AddCommand(newCoordAgentsCmd(&jsonFlag))
+	cmd.AddCommand(newCoordClaimCmd(&jsonFlag))
 	cmd.AddCommand(newCoordClaimsCmd(&jsonFlag))
 	cmd.AddCommand(newCoordDecisionsCmd(&jsonFlag))
 	cmd.AddCommand(newCoordFeedCmd(&jsonFlag))
@@ -318,6 +320,264 @@ func newCoordAgentsCmd(jsonFlag *bool) *cobra.Command {
 	}
 
 	cmd.Flags().BoolVar(&allWorkspaces, "all", false, "list agents across all registered workspaces")
+	return cmd
+}
+
+// --- Claim ---
+
+// JSONCoordClaimOutput is the top-level JSON output for
+// "graft coord claim --json" and the "graft_coord_claim" MCP tool.
+type JSONCoordClaimOutput struct {
+	SchemaVersion         int                        `json:"schemaVersion,omitempty"`
+	Status                string                     `json:"status"`
+	EntityKey             string                     `json:"entity_key"`
+	EntityKeyHash         string                     `json:"entity_key_hash,omitempty"`
+	File                  string                     `json:"file,omitempty"`
+	AgentID               string                     `json:"agent_id,omitempty"`
+	AgentName             string                     `json:"agent_name,omitempty"`
+	Mode                  string                     `json:"mode"`
+	Intent                string                     `json:"intent,omitempty"`
+	SignatureInvariant    bool                       `json:"signature_invariant"`
+	ExpectedSignatureHash string                     `json:"expected_signature_hash,omitempty"`
+	ClaimedAt             string                     `json:"claimed_at,omitempty"`
+	HeldBy                string                     `json:"held_by,omitempty"`
+	HeldByID              string                     `json:"held_by_id,omitempty"`
+	IntentCollisions      []coord.IntentCollision    `json:"intent_collisions"`
+	AffectedCallerClaims  []coord.CallerLeaseImpact  `json:"affected_caller_claims"`
+	PolicyDecision        *coord.ClaimPolicyDecision `json:"policy_decision,omitempty"`
+}
+
+func validateCoordClaimMode(raw string) (coord.ClaimMode, error) {
+	mode := strings.TrimSpace(raw)
+	if mode == "" {
+		return coord.ClaimEditing, nil
+	}
+	switch mode {
+	case coord.ClaimEditing, coord.ClaimWatching, coord.ClaimBodyEdit, coord.ClaimSignatureEdit:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid claim mode %q: expected editing, watching, body_edit, or signature_edit", raw)
+	}
+}
+
+func coordClaimAdvisoryDecision(c *coord.Coordinator, req coord.ClaimRequest, report *coord.ClaimAcquireReport) *coord.ClaimPolicyDecision {
+	if report == nil || (len(report.AffectedCallerClaims) == 0 && len(report.IntentCollisions) == 0) {
+		return nil
+	}
+
+	conflictMode := c.Config.ConflictMode
+	if cfg, err := c.ReadRepoConfig(); err == nil && cfg.ConflictMode != "" {
+		conflictMode = cfg.ConflictMode
+	}
+
+	var maxSim float64
+	for _, col := range report.IntentCollisions {
+		if float64(col.CosineSim) > maxSim {
+			maxSim = float64(col.CosineSim)
+		}
+	}
+
+	decision, err := coord.EvaluateClaimPolicy(coord.ClaimPolicyInput{
+		Attempt: coord.ClaimPolicyAttempt{
+			Mode:                 req.Mode,
+			CallerImpactCount:    len(report.AffectedCallerClaims),
+			IntentCollisionScore: maxSim,
+		},
+		Repo: coord.ClaimPolicyRepo{
+			ConflictMode: conflictMode,
+		},
+		Entity: coord.ClaimPolicyEntity{
+			Key:  req.EntityKey,
+			File: req.File,
+		},
+	})
+	if err != nil {
+		return nil
+	}
+	return decision
+}
+
+func coordClaimReportToJSON(c *coord.Coordinator, activeID string, req coord.ClaimRequest, report *coord.ClaimAcquireReport) JSONCoordClaimOutput {
+	out := JSONCoordClaimOutput{
+		SchemaVersion:         JSONSchemaVersion,
+		Status:                "claimed",
+		EntityKey:             req.EntityKey,
+		EntityKeyHash:         coord.EntityKeyHash(req.EntityKey),
+		File:                  req.File,
+		AgentID:               activeID,
+		Mode:                  req.Mode,
+		Intent:                req.Intent,
+		SignatureInvariant:    req.Mode == coord.ClaimBodyEdit || req.SignatureInvariant,
+		ExpectedSignatureHash: req.ExpectedSignatureHash,
+		IntentCollisions:      []coord.IntentCollision{},
+		AffectedCallerClaims:  []coord.CallerLeaseImpact{},
+	}
+	if report != nil {
+		if report.Claim != nil {
+			out.EntityKey = report.Claim.EntityKey
+			out.EntityKeyHash = report.Claim.EntityKeyHash
+			out.File = report.Claim.File
+			out.AgentID = report.Claim.Agent
+			out.AgentName = report.Claim.AgentName
+			out.Mode = report.Claim.Mode
+			out.Intent = report.Claim.Intent
+			out.SignatureInvariant = report.Claim.SignatureInvariant
+			out.ExpectedSignatureHash = report.Claim.ExpectedSignatureHash
+			if !report.Claim.ClaimedAt.IsZero() {
+				out.ClaimedAt = report.Claim.ClaimedAt.Format(time.RFC3339)
+			}
+		}
+		if len(report.IntentCollisions) > 0 {
+			out.IntentCollisions = report.IntentCollisions
+		}
+		if len(report.AffectedCallerClaims) > 0 {
+			out.AffectedCallerClaims = report.AffectedCallerClaims
+		}
+		out.PolicyDecision = coordClaimAdvisoryDecision(c, req, report)
+	}
+	return out
+}
+
+func coordClaimConflictToJSON(activeID string, req coord.ClaimRequest, conflict *coord.ClaimConflictError) JSONCoordClaimOutput {
+	out := JSONCoordClaimOutput{
+		SchemaVersion:         JSONSchemaVersion,
+		Status:                "blocked",
+		EntityKey:             req.EntityKey,
+		EntityKeyHash:         coord.EntityKeyHash(req.EntityKey),
+		File:                  req.File,
+		AgentID:               activeID,
+		Mode:                  req.Mode,
+		Intent:                req.Intent,
+		SignatureInvariant:    req.Mode == coord.ClaimBodyEdit || req.SignatureInvariant,
+		ExpectedSignatureHash: req.ExpectedSignatureHash,
+		IntentCollisions:      []coord.IntentCollision{},
+		AffectedCallerClaims:  []coord.CallerLeaseImpact{},
+	}
+	if conflict != nil {
+		out.HeldBy = conflict.HeldBy
+		out.HeldByID = conflict.HeldByID
+		out.PolicyDecision = conflict.Decision
+	}
+	return out
+}
+
+func writeCoordClaimHuman(out io.Writer, res JSONCoordClaimOutput) {
+	if res.File != "" {
+		fmt.Fprintf(out, "Claimed: %s (in %s, mode: %s)\n", res.EntityKey, res.File, res.Mode)
+	} else {
+		fmt.Fprintf(out, "Claimed: %s (mode: %s)\n", res.EntityKey, res.Mode)
+	}
+	if res.SignatureInvariant {
+		if res.ExpectedSignatureHash != "" {
+			fmt.Fprintf(out, "  Signature invariant: true (expected: %s)\n", res.ExpectedSignatureHash)
+		} else {
+			fmt.Fprintln(out, "  Signature invariant: true")
+		}
+	}
+	if res.Intent != "" {
+		fmt.Fprintf(out, "  Intent: %s\n", res.Intent)
+	}
+	if len(res.IntentCollisions) > 0 {
+		fmt.Fprintf(out, "  Intent collisions (%d):\n", len(res.IntentCollisions))
+		for _, col := range res.IntentCollisions {
+			agent := col.OtherAgentName
+			if agent == "" {
+				agent = col.OtherAgentID
+			}
+			fmt.Fprintf(out, "    - agent=%s file=%s entity=%s similarity=%.2f", agent, col.OtherFile, col.OtherEntityKey, col.CosineSim)
+			if col.OtherIntent != "" {
+				fmt.Fprintf(out, " intent=%q", col.OtherIntent)
+			}
+			fmt.Fprintln(out)
+		}
+	}
+	if len(res.AffectedCallerClaims) > 0 {
+		fmt.Fprintf(out, "  Affected caller claims (%d):\n", len(res.AffectedCallerClaims))
+		for _, caller := range res.AffectedCallerClaims {
+			agent := caller.AgentName
+			if agent == "" {
+				agent = caller.AgentID
+			}
+			loc := caller.CallerFile
+			if caller.CallerLine > 0 {
+				loc = fmt.Sprintf("%s:%d", caller.CallerFile, caller.CallerLine)
+			}
+			fmt.Fprintf(out, "    - agent=%s mode=%s caller=%s (%s)\n", agent, caller.ClaimMode, caller.CallerEntityKey, loc)
+		}
+	}
+	if res.PolicyDecision != nil && res.PolicyDecision.Action != "" && res.PolicyDecision.Action != "Allow" {
+		fmt.Fprintf(out, "  Policy: %s (%s): %s\n", res.PolicyDecision.Action, res.PolicyDecision.Code, res.PolicyDecision.Reason)
+	}
+}
+
+func newCoordClaimCmd(jsonFlag *bool) *cobra.Command {
+	var (
+		file            string
+		modeFlag        string
+		intent          string
+		expectedSigHash string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "claim <entity-key>",
+		Short: "Acquire an entity claim lease",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			mode, err := validateCoordClaimMode(modeFlag)
+			if err != nil {
+				return err
+			}
+
+			c, r, err := openCoordinatorForCommand(cmd)
+			if err != nil {
+				return err
+			}
+
+			activeID := readActiveAgentID(r)
+			if activeID == "" {
+				return fmt.Errorf("no active coordination session; run 'graft workon --as <name>' first")
+			}
+			c.AgentID = activeID
+
+			entityKey := args[0]
+			filePath := strings.TrimSpace(file)
+			if filePath == "" {
+				filePath = c.ResolveEntityFile(entityKey)
+			}
+
+			req := coord.ClaimRequest{
+				EntityKey:             entityKey,
+				File:                  filePath,
+				Mode:                  mode,
+				Intent:                strings.TrimSpace(intent),
+				ExpectedSignatureHash: strings.TrimSpace(expectedSigHash),
+			}
+
+			report, err := c.AcquireClaimWithReport(activeID, req)
+			if err != nil {
+				var conflict *coord.ClaimConflictError
+				if *jsonFlag && errors.As(err, &conflict) {
+					if writeErr := writeJSON(cmd.OutOrStdout(), coordClaimConflictToJSON(activeID, req, conflict)); writeErr != nil {
+						return writeErr
+					}
+				}
+				return fmt.Errorf("claim: %w", err)
+			}
+
+			result := coordClaimReportToJSON(c, activeID, req, report)
+			if *jsonFlag {
+				return writeJSON(cmd.OutOrStdout(), result)
+			}
+
+			writeCoordClaimHuman(cmd.OutOrStdout(), result)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&file, "file", "", "file path for the entity (auto-resolved if omitted)")
+	cmd.Flags().StringVar(&modeFlag, "mode", coord.ClaimEditing, "claim mode: editing, watching, body_edit, or signature_edit")
+	cmd.Flags().StringVar(&intent, "intent", "", "semantic intent description for TurboQuant collision radar")
+	cmd.Flags().StringVar(&expectedSigHash, "expected-sig-hash", "", "expected AST signature hash for body_edit signature invariance")
 	return cmd
 }
 
