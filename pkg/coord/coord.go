@@ -540,7 +540,7 @@ func (c *Coordinator) OnCommit(commitHash object.Hash, workspaces map[string]str
 		return fmt.Errorf("list claims: %w", err)
 	}
 	for _, cl := range claims {
-		if cl.Agent != c.AgentID || cl.Mode != ClaimEditing {
+		if cl.Agent != c.AgentID || !IsWriteClaimMode(cl.Mode) {
 			continue
 		}
 		for _, change := range changes {

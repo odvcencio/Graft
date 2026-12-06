@@ -1158,7 +1158,7 @@ func mcpToolCoordCheck(args map[string]any) (any, error) {
 	var conflicts []JSONCoordCheckConflict
 	if activeID != "" {
 		for _, cl := range claims {
-			if cl.Agent != activeID && cl.Mode == coord.ClaimEditing {
+			if cl.Agent != activeID && coord.IsWriteClaimMode(cl.Mode) {
 				req := coord.ClaimRequest{
 					EntityKey: cl.EntityKey,
 					File:      cl.File,
