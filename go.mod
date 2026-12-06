@@ -4,7 +4,7 @@ go 1.25.7
 
 require (
 	github.com/BurntSushi/toml v1.6.0
-	github.com/klauspost/compress v1.19.1
+	github.com/klauspost/compress v1.20.5
 	github.com/odvcencio/gotreesitter v1.0.0-rc.2.0.20261205080254-2553da83c08e
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.11.1
