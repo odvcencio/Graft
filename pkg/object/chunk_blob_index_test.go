@@ -93,3 +93,96 @@ func TestChunkBlobIndexBatchMergesConcurrentStoreUpdates(t *testing.T) {
 		t.Fatalf("lost mapping bh2 after concurrent batch flush")
 	}
 }
+
+func TestHasChunkBackedBlobReturnsFalseWhenEntityRefMissing(t *testing.T) {
+	root := t.TempDir()
+	s := NewStore(root)
+
+	part1 := []byte("package demo\n\n")
+	part2 := []byte("func Foo() int { return 7 }\n")
+	fullBody := append(append([]byte(nil), part1...), part2...)
+
+	e1, err := s.WriteEntity(&EntityObj{Kind: "interstitial", Body: part1})
+	if err != nil {
+		t.Fatalf("WriteEntity e1: %v", err)
+	}
+	e2, err := s.WriteEntity(&EntityObj{Kind: "declaration", Name: "Foo", Body: part2})
+	if err != nil {
+		t.Fatalf("WriteEntity e2: %v", err)
+	}
+	blobHash := HashObject(TypeBlob, fullBody)
+	elHash, err := s.WriteEntityList(&EntityListObj{
+		Language:   "go",
+		Path:       "demo.go",
+		BlobHash:   blobHash,
+		EntityRefs: []Hash{e1, e2},
+	})
+	if err != nil {
+		t.Fatalf("WriteEntityList: %v", err)
+	}
+	if !s.HasChunkBackedBlob(blobHash) {
+		t.Fatalf("expected HasChunkBackedBlob(%s) == true when all EntityRefs present", blobHash)
+	}
+	if !s.Has(blobHash) {
+		t.Fatalf("expected Has(%s) == true when all EntityRefs present", blobHash)
+	}
+
+	// Remove the second EntityObj from disk so the EntityListObj is incomplete.
+	if err := os.Remove(s.objectPath(e2)); err != nil {
+		t.Fatalf("remove e2: %v", err)
+	}
+
+	if s.HasChunkBackedBlob(blobHash) {
+		t.Fatalf("expected HasChunkBackedBlob(%s) == false when EntityRef %s is missing", blobHash, e2)
+	}
+	if s.Has(blobHash) {
+		t.Fatalf("expected Has(%s) == false when EntityRef %s is missing", blobHash, e2)
+	}
+
+	// Store.Write(TypeBlob, fullBody) must NOT take the chunk-backed fast-path skip
+	// when a chunk is missing; it must persist the raw blob so ReadBlob succeeds.
+	writtenHash, err := s.Write(TypeBlob, fullBody)
+	if err != nil {
+		t.Fatalf("Write(TypeBlob): %v", err)
+	}
+	if writtenHash != blobHash {
+		t.Fatalf("writtenHash = %s, want %s", writtenHash, blobHash)
+	}
+	if _, err := os.Stat(s.objectPath(blobHash)); err != nil {
+		t.Fatalf("expected raw blob persisted on disk when chunk missing: %v", err)
+	}
+	gotBlob, err := s.ReadBlob(blobHash)
+	if err != nil {
+		t.Fatalf("ReadBlob after fallback write: %v", err)
+	}
+	if string(gotBlob.Data) != string(fullBody) {
+		t.Fatalf("ReadBlob data = %q, want %q", gotBlob.Data, fullBody)
+	}
+
+	// TryRegisterChunkBlob must also return false when a chunk is missing.
+	sFresh := NewStore(t.TempDir())
+	if _, err := sFresh.Write(TypeEntity, MarshalEntity(&EntityObj{Kind: "interstitial", Body: part1})); err != nil {
+		t.Fatal(err)
+	}
+	elData := MarshalEntityList(&EntityListObj{
+		Language:   "go",
+		Path:       "demo.go",
+		BlobHash:   blobHash,
+		EntityRefs: []Hash{e1, e2},
+	})
+	if _, err := sFresh.Write(TypeEntityList, elData); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := sFresh.TryRegisterChunkBlob(blobHash, elHash); err != nil || ok {
+		t.Fatalf("TryRegisterChunkBlob with missing chunk = (%v, %v), want (false, nil)", ok, err)
+	}
+	if _, err := sFresh.Write(TypeEntity, MarshalEntity(&EntityObj{Kind: "declaration", Name: "Foo", Body: part2})); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := sFresh.TryRegisterChunkBlob(blobHash, elHash); err != nil || !ok {
+		t.Fatalf("TryRegisterChunkBlob with all chunks = (%v, %v), want (true, nil)", ok, err)
+	}
+	if !NewStore(sFresh.root).HasChunkBackedBlob(blobHash) {
+		t.Fatalf("expected fresh Store to see registered chunk-backed blob %s", blobHash)
+	}
+}

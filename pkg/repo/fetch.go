@@ -259,12 +259,78 @@ func trackingRefName(remoteName, refName string) string {
 // copyObjectGraph walks the object graph starting from root in the source
 // store and copies all reachable objects into the destination store. It
 // returns the number of new objects written.
-func copyObjectGraph(src, dst *object.Store, root object.Hash) (int, error) {
+func copyObjectGraph(src, dst *object.Store, root object.Hash) (written int, err error) {
 	if strings.TrimSpace(string(root)) == "" {
 		return 0, nil
 	}
 
-	written := 0
+	dst.BeginChunkBlobBatch()
+	defer func() {
+		if flushErr := dst.EndChunkBlobBatch(); flushErr != nil && err == nil {
+			err = fmt.Errorf("flush chunk blob index: %w", flushErr)
+		}
+	}()
+
+	type pendingChunkBlob struct {
+		blobHash  object.Hash
+		remaining int
+	}
+	pendingELs := make(map[object.Hash]*pendingChunkBlob)
+	waitingOn := make(map[object.Hash][]object.Hash)
+
+	observeChunkBlob := func(objType object.ObjectType, h object.Hash, data []byte) error {
+		switch objType {
+		case object.TypeEntityList:
+			el, parseErr := object.UnmarshalEntityList(data)
+			if parseErr != nil || el.BlobHash == "" || len(el.EntityRefs) == 0 {
+				return nil
+			}
+			if dst.HasChunkBackedBlob(el.BlobHash) {
+				return nil
+			}
+			if _, exists := pendingELs[h]; exists {
+				return nil
+			}
+			missing := make(map[object.Hash]struct{})
+			for _, ref := range el.EntityRefs {
+				if !dst.Has(ref) {
+					missing[ref] = struct{}{}
+				}
+			}
+			if len(missing) == 0 {
+				_, regErr := dst.TryRegisterChunkBlob(el.BlobHash, h)
+				return regErr
+			}
+			pendingELs[h] = &pendingChunkBlob{
+				blobHash:  el.BlobHash,
+				remaining: len(missing),
+			}
+			for ref := range missing {
+				waitingOn[ref] = append(waitingOn[ref], h)
+			}
+		case object.TypeEntity:
+			elHashes := waitingOn[h]
+			if len(elHashes) == 0 {
+				return nil
+			}
+			delete(waitingOn, h)
+			for _, elh := range elHashes {
+				p, ok := pendingELs[elh]
+				if !ok {
+					continue
+				}
+				p.remaining--
+				if p.remaining <= 0 {
+					delete(pendingELs, elh)
+					if _, regErr := dst.TryRegisterChunkBlob(p.blobHash, elh); regErr != nil {
+						return regErr
+					}
+				}
+			}
+		}
+		return nil
+	}
+
 	seen := make(map[object.Hash]struct{})
 	stack := []object.Hash{root}
 
@@ -288,25 +354,35 @@ func copyObjectGraph(src, dst *object.Store, root object.Hash) (int, error) {
 			continue
 		}
 
-		objType, data, err := src.Read(h)
-		if err != nil {
-			if os.IsNotExist(err) {
+		objType, data, readErr := src.Read(h)
+		if readErr != nil {
+			if os.IsNotExist(readErr) {
 				continue // dangling reference; skip
 			}
-			return written, fmt.Errorf("read object %s: %w", h, err)
+			return written, fmt.Errorf("read object %s: %w", h, readErr)
 		}
 
-		if _, err := dst.Write(objType, data); err != nil {
-			return written, fmt.Errorf("write object %s: %w", h, err)
+		if _, writeErr := dst.Write(objType, data); writeErr != nil {
+			return written, fmt.Errorf("write object %s: %w", h, writeErr)
 		}
 		written++
 
+		if obsErr := observeChunkBlob(objType, h, data); obsErr != nil {
+			return written, fmt.Errorf("register chunk blob %s: %w", h, obsErr)
+		}
+
 		// Walk children.
-		children, err := objectChildren(objType, data)
-		if err != nil {
-			return written, fmt.Errorf("parse object %s (%s): %w", h, objType, err)
+		children, parseErr := objectChildren(objType, data)
+		if parseErr != nil {
+			return written, fmt.Errorf("parse object %s (%s): %w", h, objType, parseErr)
 		}
 		stack = append(stack, children...)
+	}
+
+	for elh, p := range pendingELs {
+		if _, regErr := dst.TryRegisterChunkBlob(p.blobHash, elh); regErr != nil {
+			return written, fmt.Errorf("register chunk blob %s: %w", elh, regErr)
+		}
 	}
 
 	return written, nil

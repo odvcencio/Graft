@@ -341,6 +341,85 @@ func TestFetch_RemoteTags(t *testing.T) {
 	}
 }
 
+// TestFetch_LocalRegistersChunkBackedBlobsFormatV2 verifies that fetching from
+// a Format v2 local repository registers (BlobHash -> EntityListHash) in
+// chunk_blobs.idx and preserves deduplicated chunk-backed blobs without writing
+// redundant loose raw TypeBlob files.
+func TestFetch_LocalRegistersChunkBackedBlobsFormatV2(t *testing.T) {
+	goSrc := []byte("package demo\n\nimport \"fmt\"\n\nfunc Hello(name string) string {\n\treturn fmt.Sprintf(\"hello %s\", name)\n}\n")
+	remoteRepo, commitHash := initRepoWithCommit(t, "hello.go", goSrc, "v2 initial commit")
+
+	remoteCommit, err := remoteRepo.Store.ReadCommit(commitHash)
+	if err != nil {
+		t.Fatalf("ReadCommit remote: %v", err)
+	}
+	remoteEntries, err := remoteRepo.FlattenTree(remoteCommit.TreeHash)
+	if err != nil {
+		t.Fatalf("FlattenTree remote: %v", err)
+	}
+	var goEntry TreeFileEntry
+	for _, e := range remoteEntries {
+		if e.Path == "hello.go" {
+			goEntry = e
+			break
+		}
+	}
+	if goEntry.BlobHash == "" || goEntry.EntityListHash == "" {
+		t.Fatalf("expected v2 remote tree entry with BlobHash & EntityListHash, got %+v", goEntry)
+	}
+	if !remoteRepo.Store.HasChunkBackedBlob(goEntry.BlobHash) {
+		t.Fatalf("expected remote repo to store hello.go as chunk-backed blob")
+	}
+
+	localDir := t.TempDir()
+	localRepo, err := Init(localDir)
+	if err != nil {
+		t.Fatalf("Init local: %v", err)
+	}
+	if err := localRepo.SetRemote("origin", remoteRepo.RootDir); err != nil {
+		t.Fatalf("SetRemote: %v", err)
+	}
+
+	if _, err := localRepo.Fetch("origin"); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+
+	// Re-open local repo from disk to ensure chunk_blobs.idx was flushed cleanly.
+	reopened, err := Open(localDir)
+	if err != nil {
+		t.Fatalf("Open local: %v", err)
+	}
+	gotELHash, ok := reopened.Store.LookupChunkBackedBlob(goEntry.BlobHash)
+	if !ok {
+		t.Fatalf("expected fetched v2 blob %s to be registered in chunk_blobs.idx", goEntry.BlobHash)
+	}
+	if gotELHash != goEntry.EntityListHash {
+		t.Fatalf("LookupChunkBackedBlob = %s, want %s", gotELHash, goEntry.EntityListHash)
+	}
+	if !reopened.Store.HasChunkBackedBlob(goEntry.BlobHash) {
+		t.Fatalf("expected HasChunkBackedBlob(%s) == true after local fetch", goEntry.BlobHash)
+	}
+
+	// No redundant loose raw TypeBlob should have been written on disk.
+	looseBlobPath := filepath.Join(reopened.GraftDir, "objects", string(goEntry.BlobHash[:2]), string(goEntry.BlobHash[2:]))
+	if _, statErr := os.Stat(looseBlobPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected deduplicated fetch without loose TypeBlob at %s, got statErr=%v", looseBlobPath, statErr)
+	}
+
+	blob, err := reopened.Store.ReadBlob(goEntry.BlobHash)
+	if err != nil {
+		t.Fatalf("ReadBlob after fetch: %v", err)
+	}
+	if string(blob.Data) != string(goSrc) {
+		t.Fatalf("ReadBlob data = %q, want %q", blob.Data, goSrc)
+	}
+
+	integrity := reopened.VerifyIntegrity()
+	if !integrity.OK {
+		t.Fatalf("VerifyIntegrity failed after local v2 fetch: %+v", integrity.Diagnostics)
+	}
+}
+
 func contains(s, sub string) bool {
 	return len(s) >= len(sub) && containsImpl(s, sub)
 }
