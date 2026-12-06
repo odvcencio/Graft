@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"math"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -58,7 +60,37 @@ The -i and -F flags only apply to line mode (--line) and are silently
 ignored in structural mode.`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// --kind without --entity is an error.
+			if semantic {
+				if lineMode {
+					return fmt.Errorf("--semantic cannot be used with --line")
+				}
+				if structural {
+					return fmt.Errorf("--semantic cannot be used with --structural")
+				}
+				if entityMode {
+					return fmt.Errorf("--semantic cannot be used with --entity")
+				}
+				if rewrite != "" {
+					return fmt.Errorf("--semantic cannot be used with --rewrite")
+				}
+				if sexp {
+					return fmt.Errorf("--semantic cannot be used with --sexp")
+				}
+				if since != "" || until != "" {
+					return fmt.Errorf("--semantic cannot be used with --since or --until")
+				}
+				if len(args) > 2 {
+					return fmt.Errorf("--semantic accepts at most one path prefix argument")
+				}
+				if topK <= 0 {
+					return fmt.Errorf("--top must be positive, got %d", topK)
+				}
+				if math.IsNaN(float64(minScore)) || math.IsInf(float64(minScore), 0) || minScore < -1 || minScore > 1 {
+					return fmt.Errorf("--min-score must be a finite number in [-1, 1], got %v", minScore)
+				}
+			}
+
+			// --kind without --entity or --semantic is an error.
 			if kindFilter != "" && !entityMode && !semantic {
 				return fmt.Errorf("--kind requires --entity or --semantic")
 			}
@@ -138,7 +170,11 @@ func runSemanticGrep(cmd *cobra.Command, r *repo.Repo, args []string, topK int, 
 		DeclKind:    kindFilter,
 	}
 	if len(args) > 1 {
-		opts.PathPrefix = args[1]
+		prefix := filepath.ToSlash(filepath.Clean(args[1]))
+		if prefix == "." {
+			prefix = ""
+		}
+		opts.PathPrefix = strings.TrimPrefix(prefix, "./")
 	}
 
 	results, err := r.SemanticSearch(cmd.Context(), args[0], opts)
@@ -148,10 +184,13 @@ func runSemanticGrep(cmd *cobra.Command, r *repo.Repo, args []string, topK int, 
 
 	out := cmd.OutOrStdout()
 	if jsonOutput {
-		return writeJSON(out, map[string]any{
-			"query":   args[0],
-			"history": history,
-			"results": results,
+		if results == nil {
+			results = []repo.SemanticSearchResult{}
+		}
+		return writeJSON(out, JSONSemanticSearchOutput{
+			Query:   args[0],
+			History: history,
+			Results: results,
 		})
 	}
 	for _, res := range results {

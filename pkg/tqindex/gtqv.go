@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
+	"unicode/utf8"
 
 	"github.com/odvcencio/graft/pkg/object"
 	"m31labs.dev/turboquant"
@@ -24,6 +26,14 @@ const (
 	gtqvHeaderSize        = 4 + 2 + 2 + 4 + 8 // magic(4) + version(2) + flags(2) + count(4) + seed(8)
 
 	gtqvFlagDelta uint8 = 1 << 0
+
+	gtqvMaxSpecHeaderBytes = 64 << 10
+	gtqvMaxDim             = 4096
+	gtqvMaxBands           = 16
+
+	gtqvLockRetryInterval = 5 * time.Millisecond
+	gtqvLockTimeout       = 5 * time.Second
+	gtqvLockStaleAge      = 30 * time.Second
 )
 
 var gtqvMagic = [4]byte{'G', 'T', 'Q', 'V'}
@@ -36,6 +46,7 @@ type SearchOptions struct {
 	UseFastScan bool
 	PathPrefix  string
 	DeclKind    string
+	FilterTier  *uint8
 	Allowed     map[object.Hash]struct{}
 }
 
@@ -58,6 +69,7 @@ type Index struct {
 	path    string
 	codec   *Codec
 	records map[object.Hash]*Record
+	pending map[object.Hash]*Record
 	dirty   bool
 
 	// Lazily rebuilt columnar search structures.
@@ -66,6 +78,20 @@ type Index struct {
 	matCorpus   *turboquant.MatryoshkaCorpus
 	fastCorpus  *turboquant.FastScanCorpus
 	reconCache  map[object.Hash][]float32
+}
+
+func cloneRecord(r *Record) *Record {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	if len(r.MatryoshkaCode) > 0 {
+		cp.MatryoshkaCode = append([]byte(nil), r.MatryoshkaCode...)
+	}
+	if len(r.DeltaCode) > 0 {
+		cp.DeltaCode = append([]byte(nil), r.DeltaCode...)
+	}
+	return &cp
 }
 
 // NewIndex creates an empty in-memory Index bound to diskPath (which may be empty
@@ -106,8 +132,8 @@ func Open(diskPath string) (*Index, error) {
 	return idx, nil
 }
 
-// VerifyFile checks magic, structure, and trailing SHA-256 checksum of a GTQV
-// file on disk. Returns (count, nil) when valid or (0, nil) if missing.
+// VerifyFile checks magic, structure, trailing SHA-256 checksum, quantizer
+// bounds, and every record's payload/delta integrity on disk.
 func VerifyFile(diskPath string) (int, error) {
 	raw, err := os.ReadFile(diskPath)
 	if err != nil {
@@ -137,7 +163,7 @@ func (idx *Index) Codec() *Codec {
 	return idx.codec
 }
 
-// Get returns a copy of the stored Record for chunkHash, if present.
+// Get returns a deep copy of the stored Record for chunkHash, if present.
 func (idx *Index) Get(chunkHash object.Hash) (*Record, bool) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
@@ -145,8 +171,7 @@ func (idx *Index) Get(chunkHash object.Hash) (*Record, bool) {
 	if !ok {
 		return nil, false
 	}
-	cp := *rec
-	return &cp, true
+	return cloneRecord(rec), true
 }
 
 // HasAtTier returns true if chunkHash is already indexed at tier >= minTier.
@@ -158,8 +183,8 @@ func (idx *Index) HasAtTier(chunkHash object.Hash, minTier uint8) bool {
 }
 
 // UpsertChunk embeds and inserts in into the index if it is not already indexed
-// at >= embedder.Tier(). When in.ParentChunkHash is already present in the index,
-// it encodes a compact Delta-TQ lineage residual with exact SemanticDrift.
+// at >= actual embedding tier. When in.ParentChunkHash is already present at the
+// SAME tier, it encodes a compact Delta-TQ lineage residual with exact SemanticDrift.
 func (idx *Index) UpsertChunk(ctx context.Context, in ChunkInput, emb Embedder) (*Record, bool, error) {
 	if in.ChunkHash == "" {
 		return nil, false, fmt.Errorf("tqindex: empty chunk hash")
@@ -168,73 +193,195 @@ func (idx *Index) UpsertChunk(ctx context.Context, in ChunkInput, emb Embedder) 
 		emb = NewStructuralEmbedder()
 	}
 
-	idx.mu.RLock()
+	// Acquire write lock because reconstructLocked populates reconCache.
+	idx.mu.Lock()
 	if existing, ok := idx.records[in.ChunkHash]; ok && existing.Tier >= emb.Tier() {
-		cp := *existing
-		idx.mu.RUnlock()
-		return &cp, false, nil
+		cp := cloneRecord(existing)
+		idx.mu.Unlock()
+		return cp, false, nil
 	}
 	var parentVec []float32
+	var parentTier uint8
+	hasParent := false
 	if in.ParentChunkHash != "" {
-		parentVec, _ = idx.reconstructLocked(in.ParentChunkHash, 0)
+		if pRec, ok := idx.records[in.ParentChunkHash]; ok {
+			if pv, err := idx.reconstructLocked(in.ParentChunkHash, 0); err == nil && len(pv) == idx.codec.Dim() {
+				parentVec = make([]float32, len(pv))
+				copy(parentVec, pv)
+				parentTier = pRec.Tier
+				hasParent = true
+			}
+		}
 	}
 	codec := idx.codec
-	idx.mu.RUnlock()
+	idx.mu.Unlock()
 
-	vec, err := emb.EmbedChunk(ctx, in)
+	vec, actualTier, err := embedChunkActual(ctx, emb, in)
 	if err != nil {
+		return nil, false, err
+	}
+	if err := ValidateFiniteVector(vec); err != nil {
 		return nil, false, err
 	}
 
 	var rec *Record
-	if len(parentVec) == codec.Dim() {
-		rec, err = codec.EncodeLineage(in, emb.Tier(), parentVec, vec)
+	// Only encode Delta-TQ residuals when parent and child share the same vector space (tier).
+	if hasParent && parentTier == actualTier {
+		rec, err = codec.EncodeLineage(in, actualTier, parentVec, vec)
 	} else {
-		rec, err = codec.EncodeKeyframe(in, emb.Tier(), vec)
+		rec, err = codec.EncodeKeyframe(in, actualTier, vec)
 	}
 	if err != nil {
 		return nil, false, err
 	}
 
 	idx.mu.Lock()
-	idx.records[rec.ChunkHash] = rec
+	if existing, ok := idx.records[in.ChunkHash]; ok && existing.Tier >= actualTier {
+		cp := cloneRecord(existing)
+		idx.mu.Unlock()
+		return cp, false, nil
+	}
+	// If overwriting an existing record with a higher tier, promote any existing
+	// IsDelta children that depended on the old tier to keyframes before replacing.
+	if existing, ok := idx.records[in.ChunkHash]; ok && existing.Tier != actualTier {
+		idx.promoteDependentDeltasLocked(in.ChunkHash)
+	}
+	stored := cloneRecord(rec)
+	idx.records[stored.ChunkHash] = stored
+	if idx.pending == nil {
+		idx.pending = make(map[object.Hash]*Record)
+	}
+	idx.pending[stored.ChunkHash] = cloneRecord(stored)
 	idx.dirty = true
 	idx.corpusBuilt = false
 	idx.reconCache = nil
-	cp := *rec
+	cp := cloneRecord(stored)
 	idx.mu.Unlock()
-	return &cp, true, nil
+	return cp, true, nil
 }
 
-// UpsertRecord inserts a pre-encoded Record directly into the index.
+func (idx *Index) promoteDependentDeltasLocked(parentHash object.Hash) {
+	for h, child := range idx.records {
+		if !child.IsDelta || child.ParentChunkHash != parentHash {
+			continue
+		}
+		vec, err := idx.reconstructLocked(h, 0)
+		if err != nil {
+			continue
+		}
+		kf, err := idx.codec.EncodeKeyframe(ChunkInput{
+			ChunkHash:       child.ChunkHash,
+			ParentChunkHash: child.ParentChunkHash,
+			Path:            child.Path,
+			IdentityKey:     child.IdentityKey,
+			DeclKind:        child.DeclKind,
+			Signature:       child.Signature,
+		}, child.Tier, vec)
+		if err != nil {
+			continue
+		}
+		kf.SemanticDrift = child.SemanticDrift
+		kf.CosineSim = child.CosineSim
+		idx.records[h] = kf
+		if idx.pending == nil {
+			idx.pending = make(map[object.Hash]*Record)
+		}
+		idx.pending[h] = cloneRecord(kf)
+	}
+}
+
+// UpsertRecord inserts a deep copy of a pre-encoded Record directly into the index.
 func (idx *Index) UpsertRecord(rec *Record) {
 	if rec == nil || rec.ChunkHash == "" {
 		return
 	}
 	idx.mu.Lock()
-	cp := *rec
-	idx.records[cp.ChunkHash] = &cp
+	cp := cloneRecord(rec)
+	idx.records[cp.ChunkHash] = cp
+	if idx.pending == nil {
+		idx.pending = make(map[object.Hash]*Record)
+	}
+	idx.pending[cp.ChunkHash] = cloneRecord(cp)
 	idx.dirty = true
 	idx.corpusBuilt = false
 	idx.reconCache = nil
 	idx.mu.Unlock()
 }
 
-// Save atomically persists the GTQV binary index to disk if dirty (or if force is true).
+func acquireGTQVFileLock(lockPath string) (*os.File, error) {
+	deadline := time.Now().Add(gtqvLockTimeout)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("tqindex lock: %w", err)
+		}
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > gtqvLockStaleAge {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("tqindex lock timeout: %s", lockPath)
+		}
+		time.Sleep(gtqvLockRetryInterval)
+	}
+}
+
+// Save atomically persists the GTQV binary index to disk using a lockfile and
+// merging any records written concurrently by other processes/worktrees.
 func (idx *Index) Save() error {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	if idx.path == "" || !idx.dirty {
 		return nil
 	}
-	raw, err := idx.marshalLocked()
+	dir := filepath.Dir(idx.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("tqindex: mkdir: %w", err)
+	}
+
+	lockPath := idx.path + ".lock"
+	lockFile, err := acquireGTQVFileLock(lockPath)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(idx.path), 0o755); err != nil {
-		return fmt.Errorf("tqindex: mkdir: %w", err)
+	defer func() {
+		_ = lockFile.Close()
+		_ = os.Remove(lockPath)
+	}()
+
+	// Merge any records written on disk by concurrent processes since Open.
+	merged := make(map[object.Hash]*Record, len(idx.records))
+	if onDisk, readErr := os.ReadFile(idx.path); readErr == nil {
+		if diskCodec, diskRecs, parseErr := UnmarshalGTQV(onDisk); parseErr == nil && diskCodec.Seed == idx.codec.Seed && diskCodec.Dim() == idx.codec.Dim() {
+			for _, r := range diskRecs {
+				merged[r.ChunkHash] = r
+			}
+		}
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(idx.path), ".tmp-vectors-*.gtqv")
+	for h, r := range idx.records {
+		if existing, ok := merged[h]; !ok || r.Tier >= existing.Tier {
+			merged[h] = cloneRecord(r)
+		}
+	}
+	for h, r := range idx.pending {
+		if existing, ok := merged[h]; !ok || r.Tier >= existing.Tier {
+			merged[h] = cloneRecord(r)
+		}
+	}
+
+	recs := make([]*Record, 0, len(merged))
+	for _, r := range merged {
+		recs = append(recs, r)
+	}
+	raw, err := MarshalGTQV(idx.codec, recs)
+	if err != nil {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(dir, ".tmp-vectors-*.gtqv")
 	if err != nil {
 		return fmt.Errorf("tqindex: create temp: %w", err)
 	}
@@ -257,7 +404,16 @@ func (idx *Index) Save() error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("tqindex: rename: %w", err)
 	}
+	if dirF, dErr := os.Open(dir); dErr == nil {
+		_ = dirF.Sync()
+		_ = dirF.Close()
+	}
+
+	idx.records = merged
+	idx.pending = nil
 	idx.dirty = false
+	idx.corpusBuilt = false
+	idx.reconCache = nil
 	return nil
 }
 
@@ -265,12 +421,44 @@ func (idx *Index) Save() error {
 func (idx *Index) MarshalBinary() ([]byte, error) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-	return idx.marshalLocked()
-}
-
-func (idx *Index) marshalLocked() ([]byte, error) {
 	recs := make([]*Record, 0, len(idx.records))
 	for _, r := range idx.records {
+		recs = append(recs, r)
+	}
+	return MarshalGTQV(idx.codec, recs)
+}
+
+// MarshalSubset serializes only records whose ChunkHash is in allowedHashes
+// (automatically including parent keyframes needed for any included delta).
+func (idx *Index) MarshalSubset(allowedHashes map[object.Hash]struct{}) ([]byte, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	selected := make(map[object.Hash]*Record)
+	var addWithParents func(h object.Hash, depth int)
+	addWithParents = func(h object.Hash, depth int) {
+		if depth > 64 {
+			return
+		}
+		if _, ok := selected[h]; ok {
+			return
+		}
+		rec, ok := idx.records[h]
+		if !ok {
+			return
+		}
+		selected[h] = rec
+		if rec.IsDelta && rec.ParentChunkHash != "" {
+			addWithParents(rec.ParentChunkHash, depth+1)
+		}
+	}
+	for h := range allowedHashes {
+		addWithParents(h, 0)
+	}
+	if len(selected) == 0 {
+		return nil, nil
+	}
+	recs := make([]*Record, 0, len(selected))
+	for _, r := range selected {
 		recs = append(recs, r)
 	}
 	return MarshalGTQV(idx.codec, recs)
@@ -282,15 +470,43 @@ func (idx *Index) Search(ctx context.Context, query string, emb Embedder, opts S
 	if emb == nil {
 		emb = NewStructuralEmbedder()
 	}
-	qVec, err := emb.EmbedQuery(ctx, query)
+	qVec, qTier, err := embedQueryActual(ctx, emb, query)
 	if err != nil {
 		return nil, err
+	}
+	if opts.FilterTier == nil {
+		t := qTier
+		opts.FilterTier = &t
 	}
 	return idx.SearchByVector(qVec, opts), nil
 }
 
+func matchesDeclKindFilter(declKind, filter string) bool {
+	f := strings.ToLower(strings.TrimSpace(filter))
+	if f == "" || f == "declaration" || f == "decl" {
+		return true
+	}
+	dk := strings.ToLower(strings.TrimSpace(declKind))
+	if dk == f {
+		return true
+	}
+	switch f {
+	case "func", "function":
+		return strings.Contains(dk, "function")
+	case "method":
+		return strings.Contains(dk, "method")
+	case "type", "struct", "interface", "class":
+		return strings.Contains(dk, f)
+	}
+	return false
+}
+
 // SearchByVector runs top-K similarity search against all indexed chunks.
 func (idx *Index) SearchByVector(qVec []float32, opts SearchOptions) []SearchHit {
+	if ValidateFiniteVector(qVec) != nil {
+		return nil
+	}
+
 	idx.mu.Lock()
 	if !idx.corpusBuilt {
 		idx.rebuildCorporaLocked()
@@ -319,7 +535,7 @@ func (idx *Index) SearchByVector(qVec []float32, opts SearchOptions) []SearchHit
 	}
 
 	var accept func(int) bool
-	if opts.Allowed != nil || opts.PathPrefix != "" || opts.DeclKind != "" {
+	if opts.Allowed != nil || opts.PathPrefix != "" || opts.DeclKind != "" || opts.FilterTier != nil {
 		accept = func(i int) bool {
 			h := idx.order[i]
 			if opts.Allowed != nil {
@@ -328,10 +544,13 @@ func (idx *Index) SearchByVector(qVec []float32, opts SearchOptions) []SearchHit
 				}
 			}
 			rec := idx.records[h]
+			if opts.FilterTier != nil && rec.Tier != *opts.FilterTier {
+				return false
+			}
 			if opts.PathPrefix != "" && !strings.HasPrefix(rec.Path, opts.PathPrefix) {
 				return false
 			}
-			if opts.DeclKind != "" && !strings.EqualFold(rec.DeclKind, opts.DeclKind) {
+			if opts.DeclKind != "" && !matchesDeclKindFilter(rec.DeclKind, opts.DeclKind) {
 				return false
 			}
 			return true
@@ -476,6 +695,9 @@ func MarshalGTQV(codec *Codec, records []*Record) ([]byte, error) {
 	if codec == nil {
 		codec = DefaultCodec()
 	}
+	if uint64(len(records)) > math.MaxUint32 {
+		return nil, fmt.Errorf("gtqv: record count %d exceeds uint32", len(records))
+	}
 	sorted := make([]*Record, len(records))
 	copy(sorted, records)
 	sort.Slice(sorted, func(i, j int) bool {
@@ -515,6 +737,14 @@ func MarshalGTQV(codec *Codec, records []*Record) ([]byte, error) {
 			flags |= gtqvFlagDelta
 		}
 
+		payload := r.MatryoshkaCode
+		if r.IsDelta {
+			payload = r.DeltaCode
+		}
+		if len(payload) > math.MaxUint16 {
+			return nil, fmt.Errorf("gtqv: record %s payload size %d exceeds uint16", r.ChunkHash, len(payload))
+		}
+
 		buf.Write(chunkRaw[:])
 		buf.Write(parentRaw[:])
 		buf.WriteByte(r.Tier)
@@ -528,10 +758,6 @@ func MarshalGTQV(codec *Codec, records []*Record) ([]byte, error) {
 		writeLenString(&buf, r.DeclKind)
 		writeLenString(&buf, r.Signature)
 
-		payload := r.MatryoshkaCode
-		if r.IsDelta {
-			payload = r.DeltaCode
-		}
 		_ = binary.Write(&buf, binary.BigEndian, uint16(len(payload)))
 		buf.Write(payload)
 	}
@@ -541,7 +767,41 @@ func MarshalGTQV(codec *Codec, records []*Record) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// UnmarshalGTQV validates the checksum and decodes a GTQV v1 binary payload.
+// validateMatryoshkaHeaderBounds inspects the portable turboquant Matryoshka
+// header before UnmarshalMatryoshkaIPQuantizer allocates rotation buffers,
+// preventing multi-GiB OOM on crafted GTQV headers.
+func validateMatryoshkaHeaderBounds(specHdr []byte) error {
+	if len(specHdr) == 0 || len(specHdr) > gtqvMaxSpecHeaderBytes {
+		return fmt.Errorf("gtqv: spec header size %d out of bounds", len(specHdr))
+	}
+	// TurboQuant Matryoshka wire header: magic(4) + version(1) + numBands(1) + seed(8) + bands(numBands * 5B: uint32 dim + uint8 bits)
+	// Validate if header matches TQMH prefix; otherwise fall back to safe dim check post-unmarshal.
+	if len(specHdr) >= 14 && string(specHdr[:4]) == "TQMH" {
+		numBands := int(specHdr[5])
+		if numBands <= 0 || numBands > gtqvMaxBands {
+			return fmt.Errorf("gtqv: invalid band count %d (max %d)", numBands, gtqvMaxBands)
+		}
+		if 14+numBands*5 > len(specHdr) {
+			return fmt.Errorf("gtqv: truncated band descriptors")
+		}
+		var totalDim uint64
+		for i := 0; i < numBands; i++ {
+			off := 14 + i*5
+			d := uint64(binary.LittleEndian.Uint32(specHdr[off : off+4]))
+			if d == 0 || d > gtqvMaxDim {
+				return fmt.Errorf("gtqv: band %d dim %d exceeds max %d", i, d, gtqvMaxDim)
+			}
+			totalDim += d
+			if totalDim > gtqvMaxDim {
+				return fmt.Errorf("gtqv: total dim %d exceeds max %d", totalDim, gtqvMaxDim)
+			}
+		}
+	}
+	return nil
+}
+
+// UnmarshalGTQV validates the checksum, quantizer bounds, record payloads,
+// float finiteness, and delta-chain integrity of a GTQV v1 binary payload.
 func UnmarshalGTQV(raw []byte) (*Codec, []*Record, error) {
 	if len(raw) < gtqvHeaderSize+4+sha256.Size {
 		return nil, nil, fmt.Errorf("gtqv: payload too short (%d bytes)", len(raw))
@@ -567,16 +827,23 @@ func UnmarshalGTQV(raw []byte) (*Codec, []*Record, error) {
 	if off+4 > len(body) {
 		return nil, nil, fmt.Errorf("gtqv: truncated quantizer header length")
 	}
-	specLen := int(binary.BigEndian.Uint32(body[off : off+4]))
+	specLenU := binary.BigEndian.Uint32(body[off : off+4])
 	off += 4
-	if specLen < 0 || off+specLen > len(body) {
-		return nil, nil, fmt.Errorf("gtqv: truncated quantizer header")
+	if specLenU > gtqvMaxSpecHeaderBytes || uint64(specLenU) > uint64(len(body)-off) {
+		return nil, nil, fmt.Errorf("gtqv: invalid quantizer header length %d", specLenU)
 	}
-	mq, err := turboquant.UnmarshalMatryoshkaIPQuantizer(body[off : off+specLen])
+	specHdr := body[off : off+int(specLenU)]
+	if err := validateMatryoshkaHeaderBounds(specHdr); err != nil {
+		return nil, nil, err
+	}
+	mq, err := turboquant.UnmarshalMatryoshkaIPQuantizer(specHdr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("gtqv: unmarshal matryoshka quantizer: %w", err)
 	}
-	off += specLen
+	if mq.Dim() <= 0 || mq.Dim() > gtqvMaxDim || mq.NumBands() <= 0 || mq.NumBands() > gtqvMaxBands {
+		return nil, nil, fmt.Errorf("gtqv: quantizer shape dim=%d bands=%d out of bounds", mq.Dim(), mq.NumBands())
+	}
+	off += int(specLenU)
 
 	codec := &Codec{
 		Seed:       seed,
@@ -586,12 +853,14 @@ func UnmarshalGTQV(raw []byte) (*Codec, []*Record, error) {
 		Residual:   turboquant.NewWithSeed(mq.Dim(), DefaultDeltaResidualBits, seed+1),
 	}
 
-	if uint64(count) > uint64(len(body)-off)/64 {
+	if uint64(count) > uint64(len(body)-off)/88 {
 		return nil, nil, fmt.Errorf("gtqv: implausible record count %d for %d remaining bytes", count, len(body)-off)
 	}
+	wantDeltaBytes := turboquant.PackedSize(codec.Dim(), DefaultDeltaResidualBits)
 	recs := make([]*Record, 0, count)
+	byHash := make(map[object.Hash]*Record, count)
 	for i := uint32(0); i < count; i++ {
-		if off+32+32+1+1+4+4+4 > len(body) {
+		if len(body)-off < 32+32+1+1+4+4+4 {
 			return nil, nil, fmt.Errorf("gtqv: truncated record %d header", i)
 		}
 		chunkHash := object.Hash(hex.EncodeToString(body[off : off+32]))
@@ -609,6 +878,10 @@ func UnmarshalGTQV(raw []byte) (*Codec, []*Record, error) {
 		cos := math.Float32frombits(binary.BigEndian.Uint32(body[off+4 : off+8]))
 		deltaNorm := math.Float32frombits(binary.BigEndian.Uint32(body[off+8 : off+12]))
 		off += 12
+
+		if !isFiniteFloat32(drift) || !isFiniteFloat32(cos) || !isFiniteFloat32(deltaNorm) || deltaNorm < 0 {
+			return nil, nil, fmt.Errorf("gtqv: record %d (%s) has non-finite or negative float field", i, chunkHash)
+		}
 
 		pathStr, nextOff, err := readLenString(body, off)
 		if err != nil {
@@ -631,12 +904,12 @@ func UnmarshalGTQV(raw []byte) (*Codec, []*Record, error) {
 		}
 		off = nextOff
 
-		if off+2 > len(body) {
+		if len(body)-off < 2 {
 			return nil, nil, fmt.Errorf("gtqv: record %d truncated payload len", i)
 		}
 		payLen := int(binary.BigEndian.Uint16(body[off : off+2]))
 		off += 2
-		if off+payLen > len(body) {
+		if payLen > len(body)-off {
 			return nil, nil, fmt.Errorf("gtqv: record %d truncated payload", i)
 		}
 		payload := make([]byte, payLen)
@@ -657,16 +930,50 @@ func UnmarshalGTQV(raw []byte) (*Codec, []*Record, error) {
 			Signature:       sigStr,
 		}
 		if rec.IsDelta {
+			if len(payload) != wantDeltaBytes {
+				return nil, nil, fmt.Errorf("gtqv: record %d delta payload %d != %d bytes", i, len(payload), wantDeltaBytes)
+			}
+			if rec.ParentChunkHash == "" || rec.ParentChunkHash == rec.ChunkHash {
+				return nil, nil, fmt.Errorf("gtqv: record %d delta missing valid parent hash", i)
+			}
 			rec.DeltaCode = payload
 		} else {
+			if _, err := codec.Matryoshka.Decode(payload); err != nil {
+				return nil, nil, fmt.Errorf("gtqv: record %d invalid matryoshka payload: %w", i, err)
+			}
 			rec.MatryoshkaCode = payload
 		}
 		recs = append(recs, rec)
+		byHash[rec.ChunkHash] = rec
 	}
 	if off != len(body) {
 		return nil, nil, fmt.Errorf("gtqv: %d unexpected trailing bytes", len(body)-off)
 	}
+
+	// Validate delta parent existence and acyclicity (depth <= 64).
+	for _, r := range recs {
+		if !r.IsDelta {
+			continue
+		}
+		cur := r
+		for depth := 0; cur.IsDelta; depth++ {
+			if depth > 64 {
+				return nil, nil, fmt.Errorf("gtqv: delta chain cycle or depth > 64 at %s", r.ChunkHash)
+			}
+			parent, ok := byHash[cur.ParentChunkHash]
+			if !ok {
+				return nil, nil, fmt.Errorf("gtqv: delta record %s references missing parent %s", cur.ChunkHash, cur.ParentChunkHash)
+			}
+			cur = parent
+		}
+	}
+
 	return codec, recs, nil
+}
+
+func isFiniteFloat32(v float32) bool {
+	f := float64(v)
+	return !math.IsNaN(f) && !math.IsInf(f, 0)
 }
 
 func decodeHexHash32(h object.Hash) ([32]byte, error) {
@@ -690,19 +997,23 @@ func isAllZero32(b []byte) bool {
 
 func writeLenString(buf *bytes.Buffer, s string) {
 	if len(s) > math.MaxUint16 {
-		s = s[:math.MaxUint16]
+		cut := math.MaxUint16
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut]
 	}
 	_ = binary.Write(buf, binary.BigEndian, uint16(len(s)))
 	buf.WriteString(s)
 }
 
 func readLenString(data []byte, off int) (string, int, error) {
-	if off+2 > len(data) {
+	if len(data)-off < 2 {
 		return "", off, fmt.Errorf("truncated string length")
 	}
 	n := int(binary.BigEndian.Uint16(data[off : off+2]))
 	off += 2
-	if off+n > len(data) {
+	if n > len(data)-off {
 		return "", off, fmt.Errorf("truncated string body")
 	}
 	return string(data[off : off+n]), off + n, nil

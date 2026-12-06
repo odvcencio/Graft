@@ -9,8 +9,10 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -187,15 +189,45 @@ func normalizeMatryoshkaBands(vec []float32) {
 	normalizeL2(vec)
 }
 
-func normalizeL2(vec []float32) {
-	var sum float64
-	for _, v := range vec {
-		sum += float64(v) * float64(v)
+// ValidateFiniteVector verifies that vec is non-empty and contains only finite float32 values.
+func ValidateFiniteVector(vec []float32) error {
+	if len(vec) == 0 {
+		return fmt.Errorf("tqindex: empty vector")
 	}
-	if sum <= 1e-18 {
+	for i, v := range vec {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return fmt.Errorf("tqindex: non-finite vector component at index %d", i)
+		}
+	}
+	return nil
+}
+
+func normalizeL2(vec []float32) {
+	var maxAbs float64
+	for _, v := range vec {
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			for i := range vec {
+				vec[i] = 0
+			}
+			return
+		}
+		if a := math.Abs(f); a > maxAbs {
+			maxAbs = a
+		}
+	}
+	if maxAbs <= 1e-18 {
 		return
 	}
-	inv := float32(1.0 / math.Sqrt(sum))
+	var sum float64
+	for _, v := range vec {
+		s := float64(v) / maxAbs
+		sum += s * s
+	}
+	if sum <= 1e-18 || math.IsNaN(sum) || math.IsInf(sum, 0) {
+		return
+	}
+	inv := float32(1.0 / (maxAbs * math.Sqrt(sum)))
 	for i := range vec {
 		vec[i] *= inv
 	}
@@ -386,6 +418,10 @@ func NewHTTPEmbedder(cfg HTTPConfig) (*HTTPEmbedder, error) {
 	if base == "" {
 		return nil, fmt.Errorf("tqindex: empty embedding base URL")
 	}
+	parsedURL, err := url.Parse(base)
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
+		return nil, fmt.Errorf("tqindex: invalid embedding base URL %q (must be http/https)", base)
+	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 10 * time.Second
 	}
@@ -456,7 +492,13 @@ func (e *HTTPEmbedder) embedText(ctx context.Context, text string) ([]float32, e
 	if err != nil {
 		return nil, fmt.Errorf("tqindex http marshal: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if e.cfg.Timeout > 0 {
+		reqCtx, cancel = context.WithTimeout(ctx, e.cfg.Timeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, fmt.Errorf("tqindex http request: %w", err)
 	}
@@ -470,12 +512,20 @@ func (e *HTTPEmbedder) embedText(ctx context.Context, text string) ([]float32, e
 		return nil, fmt.Errorf("tqindex http do: %w", err)
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	const maxEmbeddingBodyBytes = 4 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxEmbeddingBodyBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("tqindex http read: %w", err)
 	}
+	if len(raw) > maxEmbeddingBodyBytes {
+		return nil, fmt.Errorf("tqindex http: response exceeds %d bytes", maxEmbeddingBodyBytes)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("tqindex http status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		snippet := strings.TrimSpace(string(raw))
+		if len(snippet) > 256 {
+			snippet = snippet[:256] + "..."
+		}
+		return nil, fmt.Errorf("tqindex http status %d: %s", resp.StatusCode, snippet)
 	}
 
 	var parsed struct {
@@ -489,7 +539,14 @@ func (e *HTTPEmbedder) embedText(ctx context.Context, text string) ([]float32, e
 	if len(parsed.Data) == 0 || len(parsed.Data[0].Embedding) == 0 {
 		return nil, fmt.Errorf("tqindex http: empty embedding response")
 	}
-	return projectToDim(parsed.Data[0].Embedding, e.dim), nil
+	if err := ValidateFiniteVector(parsed.Data[0].Embedding); err != nil {
+		return nil, err
+	}
+	out := projectToDim(parsed.Data[0].Embedding, e.dim)
+	if err := ValidateFiniteVector(out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // projectToDim adapts an arbitrary-dimension neural embedding to targetDim
@@ -523,15 +580,26 @@ func projectToDim(src []float32, targetDim int) []float32 {
 	return out
 }
 
+// TierReportingEmbedder is an optional interface implemented by fallback
+// embedders that can report the actual tier that produced a vector.
+type TierReportingEmbedder interface {
+	EmbedChunkWithTier(ctx context.Context, in ChunkInput) ([]float32, uint8, error)
+	EmbedQueryWithTier(ctx context.Context, query string) ([]float32, uint8, error)
+}
+
 // FallbackEmbedder tries Primary first and transparently falls back to Secondary
-// (typically StructuralEmbedder) if Primary is unavailable or errors.
+// (typically StructuralEmbedder) if Primary is unavailable or errors. After the
+// first primary failure, a circuit breaker trips so subsequent calls degrade to
+// Secondary immediately without stalling N * timeout.
 type FallbackEmbedder struct {
 	Primary   Embedder
 	Secondary Embedder
+
+	primaryTripped atomic.Bool
 }
 
 func (f *FallbackEmbedder) Tier() uint8 {
-	if f.Primary != nil {
+	if f.Primary != nil && !f.primaryTripped.Load() {
 		return f.Primary.Tier()
 	}
 	return f.Secondary.Tier()
@@ -546,22 +614,52 @@ func (f *FallbackEmbedder) Name() string {
 
 func (f *FallbackEmbedder) Dim() int { return f.Secondary.Dim() }
 
-func (f *FallbackEmbedder) EmbedChunk(ctx context.Context, in ChunkInput) ([]float32, error) {
-	if f.Primary != nil {
-		if vec, err := f.Primary.EmbedChunk(ctx, in); err == nil && len(vec) == f.Dim() {
-			return vec, nil
+func (f *FallbackEmbedder) EmbedChunkWithTier(ctx context.Context, in ChunkInput) ([]float32, uint8, error) {
+	if f.Primary != nil && !f.primaryTripped.Load() {
+		if vec, err := f.Primary.EmbedChunk(ctx, in); err == nil && len(vec) == f.Dim() && ValidateFiniteVector(vec) == nil {
+			return vec, f.Primary.Tier(), nil
 		}
+		f.primaryTripped.Store(true)
 	}
-	return f.Secondary.EmbedChunk(ctx, in)
+	vec, err := f.Secondary.EmbedChunk(ctx, in)
+	return vec, f.Secondary.Tier(), err
+}
+
+func (f *FallbackEmbedder) EmbedQueryWithTier(ctx context.Context, query string) ([]float32, uint8, error) {
+	if f.Primary != nil && !f.primaryTripped.Load() {
+		if vec, err := f.Primary.EmbedQuery(ctx, query); err == nil && len(vec) == f.Dim() && ValidateFiniteVector(vec) == nil {
+			return vec, f.Primary.Tier(), nil
+		}
+		f.primaryTripped.Store(true)
+	}
+	vec, err := f.Secondary.EmbedQuery(ctx, query)
+	return vec, f.Secondary.Tier(), err
+}
+
+func (f *FallbackEmbedder) EmbedChunk(ctx context.Context, in ChunkInput) ([]float32, error) {
+	vec, _, err := f.EmbedChunkWithTier(ctx, in)
+	return vec, err
 }
 
 func (f *FallbackEmbedder) EmbedQuery(ctx context.Context, query string) ([]float32, error) {
-	if f.Primary != nil {
-		if vec, err := f.Primary.EmbedQuery(ctx, query); err == nil && len(vec) == f.Dim() {
-			return vec, nil
-		}
+	vec, _, err := f.EmbedQueryWithTier(ctx, query)
+	return vec, err
+}
+
+func embedChunkActual(ctx context.Context, emb Embedder, in ChunkInput) ([]float32, uint8, error) {
+	if tr, ok := emb.(TierReportingEmbedder); ok {
+		return tr.EmbedChunkWithTier(ctx, in)
 	}
-	return f.Secondary.EmbedQuery(ctx, query)
+	vec, err := emb.EmbedChunk(ctx, in)
+	return vec, emb.Tier(), err
+}
+
+func embedQueryActual(ctx context.Context, emb Embedder, query string) ([]float32, uint8, error) {
+	if tr, ok := emb.(TierReportingEmbedder); ok {
+		return tr.EmbedQueryWithTier(ctx, query)
+	}
+	vec, err := emb.EmbedQuery(ctx, query)
+	return vec, emb.Tier(), err
 }
 
 // DefaultEmbedder returns a Tier-1 HTTP embedder wrapped with Tier-0 fallback

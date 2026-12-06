@@ -115,6 +115,7 @@ func (r *Repo) BlameEntity(selector string, limit int) (*EntityBlame, error) {
 				parentHash,
 				parentCache,
 				changedCandidatePaths(parentEntries, currentEntries, ""),
+				currentCache,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("blame: %w", err)
@@ -286,7 +287,7 @@ func (r *Repo) BlameFile(path string, limit int) ([]EntityBlame, error) {
 				}
 			}
 
-			parentEnt, inParent, err := r.resolveParentEntity(curEnt, parentHash, parentCache, changedPaths)
+			parentEnt, inParent, err := r.resolveParentEntity(curEnt, parentHash, parentCache, changedPaths, currentCache)
 			if err != nil {
 				return nil, fmt.Errorf("blame: %w", err)
 			}

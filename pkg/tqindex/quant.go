@@ -95,6 +95,9 @@ func (c *Codec) EncodeKeyframe(in ChunkInput, tier uint8, vec []float32) (*Recor
 	if len(vec) != c.Dim() {
 		return nil, fmt.Errorf("tqindex: vector dim %d != codec dim %d", len(vec), c.Dim())
 	}
+	if err := ValidateFiniteVector(vec); err != nil {
+		return nil, err
+	}
 	qx := c.Matryoshka.Quantize(vec)
 	wire := c.Matryoshka.Encode(qx)
 	return &Record{
@@ -119,6 +122,12 @@ func (c *Codec) EncodeKeyframe(in ChunkInput, tier uint8, vec []float32) (*Recor
 func (c *Codec) EncodeLineage(in ChunkInput, tier uint8, parentVec, newVec []float32) (*Record, error) {
 	if len(parentVec) != c.Dim() || len(newVec) != c.Dim() {
 		return nil, fmt.Errorf("tqindex: vector dim mismatch (parent=%d new=%d codec=%d)", len(parentVec), len(newVec), c.Dim())
+	}
+	if err := ValidateFiniteVector(parentVec); err != nil {
+		return nil, fmt.Errorf("parent vector: %w", err)
+	}
+	if err := ValidateFiniteVector(newVec); err != nil {
+		return nil, fmt.Errorf("new vector: %w", err)
 	}
 	drift, cos := ComputeDrift(parentVec, newVec)
 	if in.ParentChunkHash == "" || drift > DefaultDeltaDriftThreshold {
@@ -163,10 +172,21 @@ func (c *Codec) ReconstructFloat32(rec *Record, parentVec []float32) ([]float32,
 		if err != nil {
 			return nil, fmt.Errorf("tqindex: decode matryoshka keyframe %s: %w", rec.ChunkHash, err)
 		}
-		return c.Matryoshka.Dequantize(qx), nil
+		out := c.Matryoshka.Dequantize(qx)
+		if err := ValidateFiniteVector(out); err != nil {
+			return nil, fmt.Errorf("tqindex: non-finite keyframe reconstruction %s: %w", rec.ChunkHash, err)
+		}
+		return out, nil
 	}
 	if len(parentVec) != c.Dim() {
 		return nil, fmt.Errorf("tqindex: missing parent vector for delta %s", rec.ChunkHash)
+	}
+	if math.IsNaN(float64(rec.DeltaNorm)) || math.IsInf(float64(rec.DeltaNorm), 0) || rec.DeltaNorm < 0 {
+		return nil, fmt.Errorf("tqindex: invalid delta norm %v for %s", rec.DeltaNorm, rec.ChunkHash)
+	}
+	wantPacked := turboquant.PackedSize(c.Dim(), DefaultDeltaResidualBits)
+	if len(rec.DeltaCode) != wantPacked {
+		return nil, fmt.Errorf("tqindex: delta payload size %d != %d for %s", len(rec.DeltaCode), wantPacked, rec.ChunkHash)
 	}
 	delta := c.Residual.Dequantize(rec.DeltaCode)
 	out := make([]float32, c.Dim())
@@ -174,6 +194,9 @@ func (c *Codec) ReconstructFloat32(rec *Record, parentVec []float32) ([]float32,
 		out[i] = parentVec[i] + delta[i]*rec.DeltaNorm
 	}
 	normalizeL2(out)
+	if err := ValidateFiniteVector(out); err != nil {
+		return nil, fmt.Errorf("tqindex: non-finite delta reconstruction %s: %w", rec.ChunkHash, err)
+	}
 	return out, nil
 }
 

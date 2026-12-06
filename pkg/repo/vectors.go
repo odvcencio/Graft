@@ -73,7 +73,6 @@ func (r *Repo) indexTreeVectorsInto(ctx context.Context, idx *tqindex.Index, tre
 		}
 		parentEntry, hadParent := parentMap[entry.Path]
 		if hadParent && parentEntry.BlobHash == entry.BlobHash && parentEntry.EntityListHash == entry.EntityListHash {
-			// File unchanged from parent tree; skip unless no entity is indexed yet.
 			continue
 		}
 		el, chunkHashes, err := r.loadEntitiesAndChunkHashes(entry)
@@ -81,7 +80,6 @@ func (r *Repo) indexTreeVectorsInto(ctx context.Context, idx *tqindex.Index, tre
 			continue
 		}
 
-		// Map parent identityKey -> parent chunk hash for Delta-TQ lineage links.
 		var parentChunkByKey map[string]object.Hash
 		if hadParent && (parentEntry.EntityListHash != "" || parentEntry.BlobHash != "") {
 			if pel, pHashes, pErr := r.loadEntitiesAndChunkHashes(parentEntry); pErr == nil && pel != nil {
@@ -100,7 +98,7 @@ func (r *Repo) indexTreeVectorsInto(ctx context.Context, idx *tqindex.Index, tre
 
 		for i := range el.Entities {
 			ent := &el.Entities[i]
-			if ent.Kind != entity.KindDeclaration || ent.Name == "" {
+			if ent.Kind != entity.KindDeclaration || ent.Name == "" || ent.IsSubChunk() {
 				continue
 			}
 			ch := chunkHashes[i]
@@ -128,23 +126,24 @@ func (r *Repo) indexTreeVectorsInto(ctx context.Context, idx *tqindex.Index, tre
 	return indexed, nil
 }
 
-// loadEntitiesAndChunkHashes loads the EntityList for a tree entry along with a
-// deterministic object.Hash per entity (reusing persisted EntityRefs when available,
-// or deriving the canonical EntityObj hash for legacy/unpersisted entries).
+// loadEntitiesAndChunkHashes loads the collapsed EntityList for a tree entry
+// along with a deterministic object.Hash per entity so oversized >120-line
+// declarations are always indexed with their complete body rather than header stubs.
 func (r *Repo) loadEntitiesAndChunkHashes(entry TreeFileEntry) (*entity.EntityList, []object.Hash, error) {
 	el, _, err := r.ReadOrExtractEntityList(entry)
 	if err != nil || el == nil {
 		return nil, nil, err
 	}
-	hashes := make([]object.Hash, len(el.Entities))
-	if entry.EntityListHash != "" {
-		if elo, lErr := r.Store.ReadEntityList(entry.EntityListHash); lErr == nil && len(elo.EntityRefs) == len(el.Entities) {
+	collapsed := entity.CollapseSubChunks(el, nil)
+	hashes := make([]object.Hash, len(collapsed.Entities))
+	if entry.EntityListHash != "" && len(collapsed.Entities) == len(el.Entities) {
+		if elo, lErr := r.Store.ReadEntityList(entry.EntityListHash); lErr == nil && len(elo.EntityRefs) == len(collapsed.Entities) {
 			copy(hashes, elo.EntityRefs)
-			return el, hashes, nil
+			return collapsed, hashes, nil
 		}
 	}
-	for i := range el.Entities {
-		ent := &el.Entities[i]
+	for i := range collapsed.Entities {
+		ent := &collapsed.Entities[i]
 		eObj := &object.EntityObj{
 			Kind:          ent.Kind.String(),
 			DeclKind:      ent.DeclKind,
@@ -165,7 +164,7 @@ func (r *Repo) loadEntitiesAndChunkHashes(entry TreeFileEntry) (*entity.EntityLi
 		}
 		hashes[i] = object.HashObject(object.TypeEntity, object.MarshalEntity(eObj))
 	}
-	return el, hashes, nil
+	return collapsed, hashes, nil
 }
 
 // IndexHistoryVectors walks up to maxCommits reachable from startCommit in
@@ -205,7 +204,6 @@ func (r *Repo) IndexHistoryVectors(ctx context.Context, startCommit object.Hash,
 		return 0, 0, err
 	}
 	totalIndexed := 0
-	// Walk oldest -> newest so parents exist in idx before children.
 	for i := len(chain) - 1; i >= 0; i-- {
 		node := chain[i]
 		var parentTree object.Hash
@@ -278,6 +276,34 @@ func (r *Repo) SemanticSearch(ctx context.Context, query string, opts SemanticSe
 	chunkCommit := make(map[object.Hash]object.Hash)
 	commitMsg := make(map[object.Hash]string)
 
+	// Memoize (BlobHash, EntityListHash) -> declaration chunk hashes across commits
+	// to avoid O(commits * files) re-reads on unchanged files.
+	type fileChunkKey struct {
+		blobHash object.Hash
+		elHash   object.Hash
+	}
+	fileChunkCache := make(map[fileChunkKey][]object.Hash)
+	declHashesForEntry := func(e TreeFileEntry) []object.Hash {
+		key := fileChunkKey{blobHash: e.BlobHash, elHash: e.EntityListHash}
+		if cached, ok := fileChunkCache[key]; ok {
+			return cached
+		}
+		el, hashes, lErr := r.loadEntitiesAndChunkHashes(e)
+		if lErr != nil || el == nil {
+			fileChunkCache[key] = nil
+			return nil
+		}
+		var out []object.Hash
+		for j, ent := range el.Entities {
+			if ent.Kind != entity.KindDeclaration || ent.IsSubChunk() || hashes[j] == "" {
+				continue
+			}
+			out = append(out, hashes[j])
+		}
+		fileChunkCache[key] = out
+		return out
+	}
+
 	if opts.History {
 		maxCommits := opts.MaxCommits
 		if maxCommits <= 0 {
@@ -314,17 +340,10 @@ func (r *Repo) SemanticSearch(ctx context.Context, query string, opts SemanticSe
 			}
 			entries, _ := r.FlattenTree(node.commit.TreeHash)
 			for _, e := range entries {
-				el, hashes, lErr := r.loadEntitiesAndChunkHashes(e)
-				if lErr != nil || el == nil {
-					continue
-				}
-				for j, ent := range el.Entities {
-					if ent.Kind != entity.KindDeclaration || hashes[j] == "" {
-						continue
-					}
-					allowed[hashes[j]] = struct{}{}
-					if _, exists := chunkCommit[hashes[j]]; !exists {
-						chunkCommit[hashes[j]] = node.hash
+				for _, ch := range declHashesForEntry(e) {
+					allowed[ch] = struct{}{}
+					if _, exists := chunkCommit[ch]; !exists {
+						chunkCommit[ch] = node.hash
 					}
 				}
 			}
@@ -334,7 +353,13 @@ func (r *Repo) SemanticSearch(ctx context.Context, query string, opts SemanticSe
 		if err != nil {
 			return nil, fmt.Errorf("semantic search: read HEAD commit: %w", err)
 		}
-		if _, err := r.indexTreeVectorsInto(ctx, idx, headCommit.TreeHash, "", emb); err != nil {
+		var parentTree object.Hash
+		if len(headCommit.Parents) > 0 {
+			if pc, pErr := r.Store.ReadCommit(headCommit.Parents[0]); pErr == nil {
+				parentTree = pc.TreeHash
+			}
+		}
+		if _, err := r.indexTreeVectorsInto(ctx, idx, headCommit.TreeHash, parentTree, emb); err != nil {
 			return nil, err
 		}
 		entries, err := r.FlattenTree(headCommit.TreeHash)
@@ -342,15 +367,8 @@ func (r *Repo) SemanticSearch(ctx context.Context, query string, opts SemanticSe
 			return nil, err
 		}
 		for _, e := range entries {
-			el, hashes, lErr := r.loadEntitiesAndChunkHashes(e)
-			if lErr != nil || el == nil {
-				continue
-			}
-			for j, ent := range el.Entities {
-				if ent.Kind != entity.KindDeclaration || hashes[j] == "" {
-					continue
-				}
-				allowed[hashes[j]] = struct{}{}
+			for _, ch := range declHashesForEntry(e) {
+				allowed[ch] = struct{}{}
 			}
 		}
 	}
@@ -439,6 +457,7 @@ func (r *Repo) LogSemanticDrift(ctx context.Context, startCommit object.Hash, op
 		return nil, err
 	}
 
+	entityFiltered := opts.EntityPath != "" || opts.EntityKey != ""
 	var out []SemanticDriftEntry
 	cur := startCommit
 	scanned := 0
@@ -463,6 +482,14 @@ func (r *Repo) LogSemanticDrift(ctx context.Context, startCommit object.Hash, op
 		details, err := r.computeCommitChunkDrift(ctx, idx, parentTree, commit.TreeHash, opts.EntityPath, opts.EntityKey, emb)
 		if err != nil {
 			return nil, err
+		}
+
+		if entityFiltered && len(details) == 0 {
+			if len(commit.Parents) == 0 {
+				break
+			}
+			cur = commit.Parents[0]
+			continue
 		}
 
 		var maxDrift, sumDrift float32
@@ -523,6 +550,7 @@ func (r *Repo) computeCommitChunkDrift(
 	if err != nil {
 		return nil, err
 	}
+	curMap := indexByPath(curEntries)
 	var parentMap map[string]TreeFileEntry
 	if parentTree != "" {
 		if pe, pErr := r.FlattenTree(parentTree); pErr == nil {
@@ -552,7 +580,7 @@ func (r *Repo) computeCommitChunkDrift(
 			if pel, pHashes, pErr := r.loadEntitiesAndChunkHashes(pEntry); pErr == nil && pel != nil {
 				for i := range pel.Entities {
 					pe := &pel.Entities[i]
-					if pe.Kind != entity.KindDeclaration {
+					if pe.Kind != entity.KindDeclaration || pe.IsSubChunk() {
 						continue
 					}
 					parentByKey[pe.IdentityKey()] = struct {
@@ -563,12 +591,14 @@ func (r *Repo) computeCommitChunkDrift(
 			}
 		}
 
+		seenCurKeys := make(map[string]bool, len(el.Entities))
 		for i := range el.Entities {
 			ent := &el.Entities[i]
-			if ent.Kind != entity.KindDeclaration || ent.Name == "" {
+			if ent.Kind != entity.KindDeclaration || ent.Name == "" || ent.IsSubChunk() {
 				continue
 			}
 			key := ent.IdentityKey()
+			seenCurKeys[key] = true
 			if filterKey != "" && key != filterKey && ent.Name != filterKey {
 				continue
 			}
@@ -601,7 +631,6 @@ func (r *Repo) computeCommitChunkDrift(
 					drift, cos = tqindex.ComputeDrift(pVec, cVec)
 				}
 			} else {
-				// Newly added declaration has maximal novelty drift = 1.0.
 				_, _, _ = idx.UpsertChunk(ctx, tqindex.ChunkInputFromEntity(entry.Path, ch, ent), emb)
 				drift = 1.0
 				cos = 0.0
@@ -615,12 +644,62 @@ func (r *Repo) computeCommitChunkDrift(
 				CosineSim:     cos,
 			})
 		}
+
+		// Record declarations deleted from this modified file.
+		for key, pInfo := range parentByKey {
+			if seenCurKeys[key] {
+				continue
+			}
+			if filterKey != "" && key != filterKey && pInfo.ent.Name != filterKey {
+				continue
+			}
+			details = append(details, ChunkDriftDetail{
+				Path:          entry.Path,
+				IdentityKey:   key,
+				Name:          pInfo.ent.Name,
+				SemanticDrift: 1.0,
+				CosineSim:     0.0,
+			})
+		}
 	}
+
+	// Record declarations in files deleted completely in this commit.
+	for pPath, pEntry := range parentMap {
+		if _, stillExists := curMap[pPath]; stillExists {
+			continue
+		}
+		if filterPath != "" && pPath != filterPath {
+			continue
+		}
+		pel, _, pErr := r.loadEntitiesAndChunkHashes(pEntry)
+		if pErr != nil || pel == nil {
+			continue
+		}
+		for i := range pel.Entities {
+			pe := &pel.Entities[i]
+			if pe.Kind != entity.KindDeclaration || pe.Name == "" || pe.IsSubChunk() {
+				continue
+			}
+			key := pe.IdentityKey()
+			if filterKey != "" && key != filterKey && pe.Name != filterKey {
+				continue
+			}
+			details = append(details, ChunkDriftDetail{
+				Path:          pPath,
+				IdentityKey:   key,
+				Name:          pe.Name,
+				SemanticDrift: 1.0,
+				CosineSim:     0.0,
+			})
+		}
+	}
+
 	return details, nil
 }
 
-// writePackVectorSidecar writes a .gtqv sidecar next to packFile containing
-// TurboQuant vector records for the repository's indexed chunks.
+// writePackVectorSidecar writes a .gtqv sidecar next to packFile scoped to the
+// chunk objects actually stored in that packfile (preventing quadratic growth
+// across incremental packs), with fsync before atomic rename.
 func (r *Repo) writePackVectorSidecar(packFile string) error {
 	if packFile == "" {
 		return nil
@@ -629,17 +708,40 @@ func (r *Repo) writePackVectorSidecar(packFile string) error {
 	if err != nil || idx.Len() == 0 {
 		return err
 	}
-	raw, err := idx.MarshalBinary()
-	if err != nil {
-		return err
-	}
 	base := r.CommonDir
 	if base == "" {
 		base = r.GraftDir
 	}
+	packDir := filepath.Join(base, "objects", "pack")
+	idxPath := filepath.Join(packDir, strings.TrimSuffix(packFile, ".pack")+".idx")
+
+	var raw []byte
+	if idxBytes, rErr := os.ReadFile(idxPath); rErr == nil {
+		if packIdx, pErr := object.ReadPackIndex(idxBytes); pErr == nil {
+			entries := packIdx.Entries()
+			packHashes := make(map[object.Hash]struct{}, len(entries))
+			for _, e := range entries {
+				packHashes[e.Hash] = struct{}{}
+			}
+			raw, err = idx.MarshalSubset(packHashes)
+			if err != nil {
+				return err
+			}
+			if len(raw) == 0 {
+				return nil
+			}
+		}
+	}
+	if len(raw) == 0 {
+		raw, err = idx.MarshalBinary()
+		if err != nil {
+			return err
+		}
+	}
+
 	sidecarName := strings.TrimSuffix(packFile, ".pack") + ".gtqv"
-	sidecarPath := filepath.Join(base, "objects", "pack", sidecarName)
-	tmp, err := os.CreateTemp(filepath.Dir(sidecarPath), ".tmp-pack-*.gtqv")
+	sidecarPath := filepath.Join(packDir, sidecarName)
+	tmp, err := os.CreateTemp(packDir, ".tmp-pack-*.gtqv")
 	if err != nil {
 		return err
 	}
@@ -649,25 +751,61 @@ func (r *Repo) writePackVectorSidecar(packFile string) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	return os.Rename(tmpPath, sidecarPath)
+	if err := os.Rename(tmpPath, sidecarPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if dirF, dErr := os.Open(packDir); dErr == nil {
+		_ = dirF.Sync()
+		_ = dirF.Close()
+	}
+	return nil
 }
 
 func (r *Repo) vectorIndexDiagnostics() []RepositoryDiagnostic {
+	var out []RepositoryDiagnostic
 	vecPath := r.VectorsIndexPath()
 	if _, err := tqindex.VerifyFile(vecPath); err != nil {
-		return []RepositoryDiagnostic{{
+		out = append(out, RepositoryDiagnostic{
 			Severity: DiagnosticError,
 			Code:     "vector_index_corrupt",
 			Message:  fmt.Sprintf("GTQV vector index invalid: %v", err),
 			Path:     vecPath,
 			Repair:   "remove .graft/objects/vectors.gtqv and re-run graft grep --semantic to rebuild",
-		}}
+		})
 	}
-	return nil
+	base := r.CommonDir
+	if base == "" {
+		base = r.GraftDir
+	}
+	packDir := filepath.Join(base, "objects", "pack")
+	if entries, err := os.ReadDir(packDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".gtqv") || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			p := filepath.Join(packDir, e.Name())
+			if _, vErr := tqindex.VerifyFile(p); vErr != nil {
+				out = append(out, RepositoryDiagnostic{
+					Severity: DiagnosticError,
+					Code:     "pack_vector_sidecar_corrupt",
+					Message:  fmt.Sprintf("GTQV pack sidecar %s invalid: %v", e.Name(), vErr),
+					Path:     p,
+					Repair:   "remove the corrupt .gtqv sidecar and re-run graft gc",
+				})
+			}
+		}
+	}
+	return out
 }
 
 func firstLine(s string) string {

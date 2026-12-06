@@ -3,7 +3,9 @@ package repo
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/odvcencio/graft/pkg/diff3"
 	"github.com/odvcencio/graft/pkg/entity"
@@ -16,6 +18,8 @@ const (
 	// CrossFileMoveMinCosine is the TurboQuant cosine similarity threshold for
 	// matching a moved declaration across files when BodyHash and SkeletonHash differ.
 	CrossFileMoveMinCosine float32 = 0.85
+	// CrossFileMoveMinMargin requires a unique semantic match over the runner-up.
+	CrossFileMoveMinMargin float32 = 0.05
 	// SemanticDuplicateMinCosine is the TurboQuant cosine similarity threshold for
 	// emitting a non-blocking semantic-duplicate-candidate advisory during MergeTrees.
 	SemanticDuplicateMinCosine float32 = 0.88
@@ -56,9 +60,11 @@ type TreeMergeResult struct {
 }
 
 type movedDeclRef struct {
-	path string
-	ent  *entity.Entity
-	vec  []float32
+	path      string
+	ent       *entity.Entity
+	vec       []float32
+	bodyLen   int
+	bodyLines int
 }
 
 // MergeTrees performs a pure object-store whole-tree structural 3-way merge
@@ -68,8 +74,8 @@ type movedDeclRef struct {
 //  1. Resolves cross-file declaration moves + concurrent edits by matching
 //     deleted/added declarations across files via BodyHash -> SkeletonHash ->
 //     TurboQuant Matryoshka cosine similarity (>= 0.85), merging the concurrent
-//     edit directly into the destination file and stripping the duplicate from
-//     the source file.
+//     edit directly into the destination file and stripping moved declarations
+//     from the source file (handling multi-decl moves and source-file deletions).
 //  2. Emits non-blocking semantic-duplicate-candidate advisories when ours and
 //     theirs concurrently introduce distinct declarations with TQ similarity >= 0.88.
 func (r *Repo) MergeTrees(baseTree, oursTree, theirsTree object.Hash) (*TreeMergeResult, error) {
@@ -97,8 +103,6 @@ func (r *Repo) MergeTrees(baseTree, oursTree, theirsTree object.Hash) (*TreeMerg
 
 	out := &TreeMergeResult{ThreeWayMergeResult: res}
 
-	// Build merged content index so cross-file move resolution can rewrite
-	// source/destination files cleanly in memory.
 	fileByPath := make(map[string]*ThreeWayFileResult, len(res.Files))
 	for i := range res.Files {
 		fileByPath[res.Files[i].Path] = &res.Files[i]
@@ -108,13 +112,52 @@ func (r *Repo) MergeTrees(baseTree, oursTree, theirsTree object.Hash) (*TreeMerg
 	oursDeleted, oursAdded, oursModified := r.collectTreeDeclDeltas(baseMap, oursMap, emb)
 	theirsDeleted, theirsAdded, theirsModified := r.collectTreeDeclDeltas(baseMap, theirsMap, emb)
 
-	// 1a. Ours moved decl from fileA -> fileB while theirs modified it in fileA.
-	r.applyCrossFileMoveEdits(out, fileByPath, baseMap, oursMap, theirsMap, oursDeleted, oursAdded, theirsModified, "ours")
-	// 1b. Theirs moved decl from fileA -> fileB while ours modified it in fileA.
-	r.applyCrossFileMoveEdits(out, fileByPath, baseMap, theirsMap, oursMap, theirsDeleted, theirsAdded, oursModified, "theirs")
+	movedAddedOurs := make(map[string]bool)
+	movedAddedTheirs := make(map[string]bool)
+	removedOursBySource := make(map[string]map[string]bool)
+	removedTheirsBySource := make(map[string]map[string]bool)
 
-	// 2. Detect semantic-duplicate additions across oursAdded and theirsAdded.
-	out.SemanticDuplicates = detectSemanticDuplicates(oursAdded, theirsAdded)
+	// 1a. Ours moved decl from fileA -> fileB while theirs modified it in fileA.
+	r.applyCrossFileMoveEdits(out, fileByPath, oursMap, oursDeleted, oursAdded, theirsModified, "ours", movedAddedOurs, removedOursBySource)
+	// 1b. Theirs moved decl from fileA -> fileB while ours modified it in fileA.
+	r.applyCrossFileMoveEdits(out, fileByPath, theirsMap, theirsDeleted, theirsAdded, oursModified, "theirs", movedAddedTheirs, removedTheirsBySource)
+
+	// Re-merge each affected source file ONCE with the cumulative set of moved
+	// declarations removed so multi-declaration moves never resurrect earlier moves.
+	allAffectedSources := make(map[string]struct{}, len(removedOursBySource)+len(removedTheirsBySource))
+	for p := range removedOursBySource {
+		allAffectedSources[p] = struct{}{}
+	}
+	for p := range removedTheirsBySource {
+		allAffectedSources[p] = struct{}{}
+	}
+	sortedSources := make([]string, 0, len(allAffectedSources))
+	for p := range allAffectedSources {
+		sortedSources = append(sortedSources, p)
+	}
+	sort.Strings(sortedSources)
+
+	for _, srcPath := range sortedSources {
+		combinedRemoved := make(map[string]bool)
+		movedBy := "ours"
+		if len(removedTheirsBySource[srcPath]) > 0 && len(removedOursBySource[srcPath]) == 0 {
+			movedBy = "theirs"
+		}
+		for k := range removedOursBySource[srcPath] {
+			combinedRemoved[k] = true
+		}
+		for k := range removedTheirsBySource[srcPath] {
+			combinedRemoved[k] = true
+		}
+		moverMap, editorMap := oursMap, theirsMap
+		if movedBy == "theirs" {
+			moverMap, editorMap = theirsMap, oursMap
+		}
+		_ = r.remergeSourceWithoutMovedDecls(fileByPath, baseMap, moverMap, editorMap, srcPath, combinedRemoved, movedBy, out)
+	}
+
+	// 2. Detect semantic-duplicate additions across non-moved oursAdded and theirsAdded.
+	out.SemanticDuplicates = detectSemanticDuplicates(oursAdded, theirsAdded, movedAddedOurs, movedAddedTheirs)
 
 	return out, nil
 }
@@ -134,9 +177,11 @@ func (r *Repo) collectTreeDeclDeltas(
 		var bEL, sEL *entity.EntityList
 		if inBase {
 			bEL, _, _ = r.ReadOrExtractEntityList(bEntry)
+			bEL = entity.CollapseSubChunks(bEL, nil)
 		}
 		if inSide {
 			sEL, _, _ = r.ReadOrExtractEntityList(sEntry)
+			sEL = entity.CollapseSubChunks(sEL, nil)
 		}
 		var bDecls, sDecls map[string]*entity.Entity
 		if bEL != nil {
@@ -146,26 +191,59 @@ func (r *Repo) collectTreeDeclDeltas(
 			sDecls = entity.BuildEntityMap(sEL)
 		}
 
-		for key, be := range bDecls {
-			if be.Kind != entity.KindDeclaration || be.Name == "" {
-				continue
-			}
-			se, stillThere := sDecls[key]
-			if !stillThere {
-				vec, _ := emb.EmbedChunk(ctx, tqindex.ChunkInputFromEntity(p, "", be))
-				deleted = append(deleted, movedDeclRef{path: p, ent: be, vec: vec})
-			} else if se.BodyHash != be.BodyHash {
-				vec, _ := emb.EmbedChunk(ctx, tqindex.ChunkInputFromEntity(p, "", se))
-				modified = append(modified, movedDeclRef{path: p, ent: se, vec: vec})
+		// Iterate in deterministic slice order (never random Go map order).
+		if bEL != nil {
+			for i := range bEL.Entities {
+				be := &bEL.Entities[i]
+				if be.Kind != entity.KindDeclaration || be.Name == "" || be.IsSubChunk() {
+					continue
+				}
+				key := be.IdentityKey()
+				se, stillThere := sDecls[key]
+				if !stillThere {
+					in := tqindex.ChunkInputFromEntity("", "", be)
+					vec, _ := emb.EmbedChunk(ctx, in)
+					bodyStr := string(be.Body)
+					deleted = append(deleted, movedDeclRef{
+						path:      p,
+						ent:       be,
+						vec:       vec,
+						bodyLen:   len(strings.TrimSpace(bodyStr)),
+						bodyLines: strings.Count(bodyStr, "\n") + 1,
+					})
+				} else if se.BodyHash != be.BodyHash {
+					in := tqindex.ChunkInputFromEntity("", "", se)
+					vec, _ := emb.EmbedChunk(ctx, in)
+					bodyStr := string(se.Body)
+					modified = append(modified, movedDeclRef{
+						path:      p,
+						ent:       se,
+						vec:       vec,
+						bodyLen:   len(strings.TrimSpace(bodyStr)),
+						bodyLines: strings.Count(bodyStr, "\n") + 1,
+					})
+				}
 			}
 		}
-		for key, se := range sDecls {
-			if se.Kind != entity.KindDeclaration || se.Name == "" {
-				continue
-			}
-			if _, existed := bDecls[key]; !existed {
-				vec, _ := emb.EmbedChunk(ctx, tqindex.ChunkInputFromEntity(p, "", se))
-				added = append(added, movedDeclRef{path: p, ent: se, vec: vec})
+		if sEL != nil {
+			for i := range sEL.Entities {
+				se := &sEL.Entities[i]
+				if se.Kind != entity.KindDeclaration || se.Name == "" || se.IsSubChunk() {
+					continue
+				}
+				key := se.IdentityKey()
+				if _, existed := bDecls[key]; !existed {
+					in := tqindex.ChunkInputFromEntity("", "", se)
+					vec, _ := emb.EmbedChunk(ctx, in)
+					bodyStr := string(se.Body)
+					added = append(added, movedDeclRef{
+						path:      p,
+						ent:       se,
+						vec:       vec,
+						bodyLen:   len(strings.TrimSpace(bodyStr)),
+						bodyLines: strings.Count(bodyStr, "\n") + 1,
+					})
+				}
 			}
 		}
 	}
@@ -175,9 +253,11 @@ func (r *Repo) collectTreeDeclDeltas(
 func (r *Repo) applyCrossFileMoveEdits(
 	out *TreeMergeResult,
 	fileByPath map[string]*ThreeWayFileResult,
-	baseMap, moverMap, editorMap map[string]TreeFileEntry,
+	moverMap map[string]TreeFileEntry,
 	moverDeleted, moverAdded, editorModified []movedDeclRef,
 	movedBy string,
+	movedAddedKeys map[string]bool,
+	removedBySource map[string]map[string]bool,
 ) {
 	if len(moverDeleted) == 0 || len(moverAdded) == 0 || len(editorModified) == 0 {
 		return
@@ -195,43 +275,80 @@ func (r *Repo) applyCrossFileMoveEdits(
 			continue
 		}
 
-		// Find best matching newly added declaration in a DIFFERENT file on mover's side.
+		delExt := strings.ToLower(filepath.Ext(del.path))
 		bestIdx := -1
 		bestTier := ""
 		bestScore := float32(-1)
+		secondScore := float32(-1)
+		exactBodyMatches := 0
+		exactSkelMatches := 0
+
 		for i, add := range moverAdded {
 			if usedAdded[i] || add.path == del.path {
+				continue
+			}
+			if delExt != "" && !strings.EqualFold(filepath.Ext(add.path), delExt) {
 				continue
 			}
 			if add.ent.DeclKind != "" && del.ent.DeclKind != "" && add.ent.DeclKind != del.ent.DeclKind {
 				continue
 			}
-			switch {
-			case del.ent.BodyHash != "" && del.ent.BodyHash == add.ent.BodyHash:
+			if del.ent.BodyHash != "" && del.ent.BodyHash == add.ent.BodyHash {
+				exactBodyMatches++
 				bestIdx, bestTier, bestScore = i, "body_hash", 1.0
-			case del.ent.SkeletonHash != "" && del.ent.SkeletonHash == add.ent.SkeletonHash && bestScore < 0.99:
-				bestIdx, bestTier, bestScore = i, "skeleton_hash", 0.99
-			default:
-				_, cos := tqindex.ComputeDrift(del.vec, add.vec)
-				if cos >= CrossFileMoveMinCosine && cos > bestScore {
-					bestIdx, bestTier, bestScore = i, "tq_semantic", cos
-				}
+				continue
 			}
-			if bestTier == "body_hash" {
-				break
+			if exactBodyMatches > 0 {
+				continue
+			}
+			if del.ent.SkeletonHash != "" && del.ent.SkeletonHash == add.ent.SkeletonHash &&
+				(del.bodyLen >= 64 || del.bodyLines >= 3) && (add.bodyLen >= 64 || add.bodyLines >= 3) {
+				exactSkelMatches++
+				bestIdx, bestTier, bestScore = i, "skeleton_hash", 0.99
+				continue
+			}
+			if exactSkelMatches > 0 {
+				continue
+			}
+			if del.bodyLen < 64 && del.bodyLines < 3 {
+				continue
+			}
+			if add.bodyLen < 64 && add.bodyLines < 3 {
+				continue
+			}
+			_, cos := tqindex.ComputeDrift(del.vec, add.vec)
+			if cos > bestScore {
+				secondScore = bestScore
+				bestScore = cos
+				bestIdx = i
+				bestTier = "tq_semantic"
+			} else if cos > secondScore {
+				secondScore = cos
 			}
 		}
+
 		if bestIdx < 0 {
 			continue
 		}
+		if exactBodyMatches > 1 || (exactBodyMatches == 0 && exactSkelMatches > 1) {
+			continue
+		}
+		if bestTier == "tq_semantic" {
+			if bestScore < CrossFileMoveMinCosine {
+				continue
+			}
+			if secondScore >= CrossFileMoveMinCosine && bestScore-secondScore < CrossFileMoveMinMargin {
+				continue
+			}
+		}
+
 		usedAdded[bestIdx] = true
 		dest := moverAdded[bestIdx]
+		movedAddedKeys[dest.path+"\x00"+dest.ent.IdentityKey()] = true
 
-		// 3-way merge the declaration body: base=del.ent.Body, ours/theirs = dest.ent.Body vs ed.ent.Body.
 		var mergedBody []byte
 		hasConflict := false
 		if del.ent.BodyHash == dest.ent.BodyHash {
-			// Pure move on mover's side; take editor's updated body cleanly!
 			mergedBody = ed.ent.Body
 		} else {
 			d3 := diff3.Merge(del.ent.Body, dest.ent.Body, ed.ent.Body)
@@ -239,14 +356,13 @@ func (r *Repo) applyCrossFileMoveEdits(
 			hasConflict = d3.HasConflicts
 		}
 
-		// Patch destination file content with mergedBody.
 		if err := r.patchMergedFileDecl(fileByPath, moverMap, dest.path, dest.ent.IdentityKey(), mergedBody, false, hasConflict, out); err != nil {
 			continue
 		}
-		// Cleanly remove the moved declaration from the source file by re-merging
-		// base/ours/theirs without that declaration so any delete-vs-modify conflict
-		// is resolved while preserving unrelated concurrent edits in del.path.
-		_ = r.remergeSourceWithoutMovedDecl(fileByPath, baseMap, moverMap, editorMap, del.path, del.ent.IdentityKey(), movedBy, out)
+		if removedBySource[del.path] == nil {
+			removedBySource[del.path] = make(map[string]bool)
+		}
+		removedBySource[del.path][del.ent.IdentityKey()] = true
 
 		out.CrossFileMoves = append(out.CrossFileMoves, CrossFileMoveResolution{
 			FromPath:    del.path,
@@ -260,39 +376,76 @@ func (r *Repo) applyCrossFileMoveEdits(
 	}
 }
 
-func (r *Repo) remergeSourceWithoutMovedDecl(
+func (r *Repo) remergeSourceWithoutMovedDecls(
 	fileByPath map[string]*ThreeWayFileResult,
 	baseMap, moverMap, editorMap map[string]TreeFileEntry,
-	path, identityKey, movedBy string,
+	path string,
+	removedKeys map[string]bool,
+	movedBy string,
 	out *TreeMergeResult,
 ) error {
 	fres, ok := fileByPath[path]
-	if !ok {
+	if !ok || len(removedKeys) == 0 {
 		return nil
 	}
 	baseEntry, inBase := baseMap[path]
 	moverEntry, inMover := moverMap[path]
 	editorEntry, inEditor := editorMap[path]
+
+	// Case 1: mover deleted the entire source file (e.g. single-function file whose
+	// only declaration was moved to another file while editor edited that function).
+	if inBase && !inMover && inEditor {
+		bEL, _, bErr := r.ReadOrExtractEntityList(baseEntry)
+		eEL, _, eErr := r.ReadOrExtractEntityList(editorEntry)
+		if bErr == nil && eErr == nil && bEL != nil && eEL != nil {
+			bFiltered := filterOutEntityKeys(entity.CollapseSubChunks(bEL, nil), removedKeys)
+			eFiltered := filterOutEntityKeys(entity.CollapseSubChunks(eEL, nil), removedKeys)
+			if !hasRemainingEditsOutsideRemoved(bFiltered, eFiltered) {
+				fres.Content = nil
+				fres.Status = "deleted"
+				fres.Conflicts = 0
+				fres.EntityConflicts = nil
+				fres.Confidence = merge.MergeConfidenceStructuralClean
+				appendUniquePath(&out.DeletedPaths, path)
+				recomputeTreeConflictSummary(out.ThreeWayMergeResult)
+				return nil
+			}
+			// Editor still made unmoved changes in the deleted file: keep conflict
+			// only on the remaining unmoved content.
+			rem := entity.Reconstruct(eFiltered)
+			if movedBy == "ours" {
+				fres.Content = renderFileConflict(nil, rem)
+			} else {
+				fres.Content = renderFileConflict(rem, nil)
+			}
+			recomputeTreeConflictSummary(out.ThreeWayMergeResult)
+			return nil
+		}
+	}
+
 	if !inBase || !inMover || !inEditor {
-		return r.patchMergedFileDecl(fileByPath, baseMap, path, identityKey, nil, true, false, out)
+		for k := range removedKeys {
+			_ = r.patchMergedFileDecl(fileByPath, baseMap, path, k, nil, true, false, out)
+		}
+		return nil
 	}
 
 	bEL, _, err := r.ReadOrExtractEntityList(baseEntry)
 	if err != nil || bEL == nil {
-		return r.patchMergedFileDecl(fileByPath, baseMap, path, identityKey, nil, true, false, out)
+		return err
 	}
 	mEL, _, err := r.ReadOrExtractEntityList(moverEntry)
 	if err != nil || mEL == nil {
-		return r.patchMergedFileDecl(fileByPath, baseMap, path, identityKey, nil, true, false, out)
+		return err
 	}
 	eEL, _, err := r.ReadOrExtractEntityList(editorEntry)
 	if err != nil || eEL == nil {
-		return r.patchMergedFileDecl(fileByPath, baseMap, path, identityKey, nil, true, false, out)
+		return err
 	}
 
-	bFiltered := filterOutEntityKey(bEL, identityKey)
-	mFiltered := filterOutEntityKey(mEL, identityKey)
-	eFiltered := filterOutEntityKey(eEL, identityKey)
+	bFiltered := filterOutEntityKeys(entity.CollapseSubChunks(bEL, nil), removedKeys)
+	mFiltered := filterOutEntityKeys(entity.CollapseSubChunks(mEL, nil), removedKeys)
+	eFiltered := filterOutEntityKeys(entity.CollapseSubChunks(eEL, nil), removedKeys)
 
 	var oursEL, theirsEL *entity.EntityList
 	if movedBy == "ours" {
@@ -311,7 +464,7 @@ func (r *Repo) remergeSourceWithoutMovedDecl(
 		theirsEL,
 	)
 	if err != nil {
-		return r.patchMergedFileDecl(fileByPath, baseMap, path, identityKey, nil, true, false, out)
+		return err
 	}
 	fres.Content = mr.Merged
 	fres.Conflicts = mr.ConflictCount
@@ -327,14 +480,42 @@ func (r *Repo) remergeSourceWithoutMovedDecl(
 	return nil
 }
 
-func filterOutEntityKey(el *entity.EntityList, identityKey string) *entity.EntityList {
+func hasRemainingEditsOutsideRemoved(baseFiltered, editorFiltered *entity.EntityList) bool {
+	bMap := entity.BuildEntityMap(baseFiltered)
+	eMap := entity.BuildEntityMap(editorFiltered)
+	if len(bMap) != len(eMap) {
+		return true
+	}
+	for k, be := range bMap {
+		if be.Kind != entity.KindDeclaration {
+			continue
+		}
+		ee, ok := eMap[k]
+		if !ok || ee.BodyHash != be.BodyHash {
+			return true
+		}
+	}
+	return false
+}
+
+func appendUniquePath(paths *[]string, p string) {
+	for _, existing := range *paths {
+		if existing == p {
+			return
+		}
+	}
+	*paths = append(*paths, p)
+	sort.Strings(*paths)
+}
+
+func filterOutEntityKeys(el *entity.EntityList, keys map[string]bool) *entity.EntityList {
 	if el == nil {
 		return nil
 	}
 	cp := *el
 	cp.Entities = make([]entity.Entity, 0, len(el.Entities))
 	for _, ent := range el.Entities {
-		if ent.Kind == entity.KindDeclaration && ent.IdentityKey() == identityKey {
+		if ent.Kind == entity.KindDeclaration && keys[ent.IdentityKey()] {
 			continue
 		}
 		cp.Entities = append(cp.Entities, ent)
@@ -373,6 +554,7 @@ func (r *Repo) patchMergedFileDecl(
 	if err != nil || el == nil {
 		return fmt.Errorf("extract %s: %w", path, err)
 	}
+	el = entity.CollapseSubChunks(el, nil)
 
 	changed := false
 	newEntities := make([]entity.Entity, 0, len(el.Entities))
@@ -402,8 +584,6 @@ func (r *Repo) patchMergedFileDecl(
 		fres.Conflicts++
 		fres.Confidence = merge.MergeConfidenceConflictRequired
 	} else if fres.Status == "unchanged" || fres.Status == "conflict" {
-		// If removing the moved declaration resolved a source-file delete-vs-modify conflict,
-		// keep status clean when no conflict markers remain.
 		if fres.Status == "conflict" && remove && !containsConflictMarkers(fres.Content) {
 			fres.Status = "clean"
 			fres.Conflicts = 0
@@ -458,18 +638,33 @@ func recomputeTreeConflictSummary(res *ThreeWayMergeResult) {
 	}
 }
 
-func detectSemanticDuplicates(oursAdded, theirsAdded []movedDeclRef) []SemanticDuplicateAdvisory {
+func detectSemanticDuplicates(oursAdded, theirsAdded []movedDeclRef, movedOurs, movedTheirs map[string]bool) []SemanticDuplicateAdvisory {
 	if len(oursAdded) == 0 || len(theirsAdded) == 0 {
 		return nil
 	}
 	var advisories []SemanticDuplicateAdvisory
 	for _, o := range oursAdded {
+		if o.bodyLen < 64 && o.bodyLines < 3 {
+			continue
+		}
+		if movedOurs[o.path+"\x00"+o.ent.IdentityKey()] {
+			continue
+		}
 		for _, th := range theirsAdded {
-			// Same path & identity key is handled directly by 3-way entity merge.
+			if th.bodyLen < 64 && th.bodyLines < 3 {
+				continue
+			}
+			if movedTheirs[th.path+"\x00"+th.ent.IdentityKey()] {
+				continue
+			}
 			if o.path == th.path && o.ent.IdentityKey() == th.ent.IdentityKey() {
 				continue
 			}
 			if o.ent.DeclKind != "" && th.ent.DeclKind != "" && o.ent.DeclKind != th.ent.DeclKind {
+				continue
+			}
+			// Avoid flagging standard interface method implementations on distinct receivers.
+			if o.ent.Receiver != "" && th.ent.Receiver != "" && o.ent.Receiver != th.ent.Receiver && o.ent.Name == th.ent.Name {
 				continue
 			}
 			_, cos := tqindex.ComputeDrift(o.vec, th.vec)
@@ -490,6 +685,9 @@ func detectSemanticDuplicates(oursAdded, theirsAdded []movedDeclRef) []SemanticD
 	}
 	sort.Slice(advisories, func(i, j int) bool {
 		if advisories[i].CosineSim == advisories[j].CosineSim {
+			if advisories[i].OursPath == advisories[j].OursPath {
+				return advisories[i].TheirsPath < advisories[j].TheirsPath
+			}
 			return advisories[i].OursPath < advisories[j].OursPath
 		}
 		return advisories[i].CosineSim > advisories[j].CosineSim

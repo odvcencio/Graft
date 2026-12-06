@@ -563,6 +563,15 @@ func (r *Repo) commitFromStagingLocked(p commitStagingParams) (commitHash object
 	}
 
 	r.invalidateStatusCache()
+	if r.IsChunkStoreEnabled() {
+		var parentTreeHash object.Hash
+		if len(commitObj.Parents) > 0 && commitObj.Parents[0] != "" {
+			if pc, pErr := r.Store.ReadCommit(commitObj.Parents[0]); pErr == nil {
+				parentTreeHash = pc.TreeHash
+			}
+		}
+		_, _ = r.IndexTreeVectors(context.Background(), treeHash, parentTreeHash, tqindex.NewStructuralEmbedder())
+	}
 	r.GitShadowSyncSnapshot(p.Message, p.Author)
 	r.recordGitShadowCommit(commitHash)
 	return commitHash, nil

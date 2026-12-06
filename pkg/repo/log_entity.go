@@ -246,6 +246,7 @@ func (r *Repo) logByEntityTrackedPath(start object.Hash, limit int, relPath, ent
 						parentHash,
 						beforeCache,
 						changedCandidatePaths(beforeEntries, afterEntries, ""),
+						afterCache,
 					)
 					if err != nil {
 						if isEntityExtractionError(err) {

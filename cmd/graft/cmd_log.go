@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"time"
@@ -52,6 +53,15 @@ func newLogCmd() *cobra.Command {
 			}
 
 			if semanticDrift {
+				if all {
+					return fmt.Errorf("--semantic-drift cannot be used with --all")
+				}
+				if graph {
+					return fmt.Errorf("--semantic-drift cannot be used with --graph")
+				}
+				if math.IsNaN(float64(minDrift)) || math.IsInf(float64(minDrift), 0) || minDrift < 0 {
+					return fmt.Errorf("--min-drift must be a finite non-negative number, got %v", minDrift)
+				}
 				opts := repo.SemanticDriftOptions{
 					Limit:    limit,
 					MinDrift: minDrift,
@@ -69,15 +79,39 @@ func newLogCmd() *cobra.Command {
 					return err
 				}
 				if jsonFlag {
-					return writeJSON(cmd.OutOrStdout(), map[string]any{
-						"commits": entries,
+					jsonCommits := make([]JSONLogSemanticDriftCommit, 0, len(entries))
+					for _, e := range entries {
+						chunks := e.TopChunks
+						if chunks == nil {
+							chunks = []repo.ChunkDriftDetail{}
+						}
+						jsonCommits = append(jsonCommits, JSONLogSemanticDriftCommit{
+							Hash:         string(e.Hash),
+							ShortHash:    shortHash(e.Hash),
+							Author:       e.Commit.Author,
+							Date:         time.Unix(e.Commit.Timestamp, 0).Format("2006-01-02 15:04:05"),
+							Timestamp:    e.Commit.Timestamp,
+							Message:      e.Commit.Message,
+							MaxDrift:     e.MaxDrift,
+							AvgDrift:     e.AvgDrift,
+							MinCosine:    e.MinCosine,
+							ChangedCount: e.ChangedCount,
+							TopChunks:    chunks,
+						})
+					}
+					return writeJSON(cmd.OutOrStdout(), JSONLogSemanticDriftOutput{
+						Commits: jsonCommits,
 					})
 				}
 				out := cmd.OutOrStdout()
 				for _, entry := range entries {
 					if oneline {
+						msgLine := strings.TrimSpace(entry.Commit.Message)
+						if nl := strings.IndexByte(msgLine, '\n'); nl >= 0 {
+							msgLine = strings.TrimSpace(msgLine[:nl])
+						}
 						fmt.Fprintf(out, "%s drift=%.3f (avg=%.3f chunks=%d) %s\n",
-							shortHash(entry.Hash), entry.MaxDrift, entry.AvgDrift, entry.ChangedCount, strings.TrimSpace(entry.Commit.Message))
+							shortHash(entry.Hash), entry.MaxDrift, entry.AvgDrift, entry.ChangedCount, msgLine)
 						continue
 					}
 					fmt.Fprintf(out, "commit %s  [max-drift=%.3f avg=%.3f min-cos=%.3f chunks=%d]\n",

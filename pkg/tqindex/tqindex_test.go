@@ -236,12 +236,69 @@ func TestHTTPEmbedderAndFallback(t *testing.T) {
 		t.Fatalf("projected dim = %d want %d", len(vec), DefaultDim)
 	}
 
-	// Verify FallbackEmbedder degrades cleanly to Tier-0 if HTTP endpoint fails.
+	// Verify FallbackEmbedder degrades cleanly to Tier-0 if HTTP endpoint fails
+	// and stamps records with actual TierStructural (0), never TierNeural (1).
 	badEmb, _ := NewHTTPEmbedder(HTTPConfig{BaseURL: "http://127.0.0.1:1"})
 	fb := &FallbackEmbedder{Primary: badEmb, Secondary: NewStructuralEmbedder()}
-	fbVec, err := fb.EmbedQuery(context.Background(), "verify signature")
-	if err != nil || len(fbVec) != DefaultDim {
-		t.Fatalf("fallback failed: len=%d err=%v", len(fbVec), err)
+	fbVec, tier, err := fb.EmbedQueryWithTier(context.Background(), "verify signature")
+	if err != nil || len(fbVec) != DefaultDim || tier != TierStructural {
+		t.Fatalf("fallback failed: len=%d tier=%d err=%v", len(fbVec), tier, err)
+	}
+	idx := NewIndex("", DefaultCodec())
+	rec, _, err := idx.UpsertChunk(context.Background(), ChunkInput{
+		ChunkHash: fakeHash("fb-chunk"),
+		Path:      "a.go",
+		Name:      "Verify",
+		Body:      "func Verify() {}",
+	}, fb)
+	if err != nil || rec.Tier != TierStructural {
+		t.Fatalf("expected fallback record Tier=%d, got %+v err=%v", TierStructural, rec, err)
+	}
+}
+
+func TestIndexConcurrentUpsertWithParentRaceSafe(t *testing.T) {
+	ctx := context.Background()
+	emb := NewStructuralEmbedder()
+	idx := NewIndex(filepath.Join(t.TempDir(), "concurrent.gtqv"), DefaultCodec())
+
+	parent := ChunkInput{
+		ChunkHash: fakeHash("parent"),
+		Path:      "svc.go",
+		Name:      "Process",
+		DeclKind:  "function_declaration",
+		Body:      "func Process(x int) int { return x + 1 }",
+	}
+	if _, _, err := idx.UpsertChunk(ctx, parent, emb); err != nil {
+		t.Fatalf("Upsert parent: %v", err)
+	}
+
+	errCh := make(chan error, 16)
+	for g := 0; g < 16; g++ {
+		go func(id int) {
+			child := ChunkInput{
+				ChunkHash:       fakeHash(fmt.Sprintf("child-%d", id)),
+				ParentChunkHash: parent.ChunkHash,
+				Path:            "svc.go",
+				Name:            "Process",
+				DeclKind:        "function_declaration",
+				Body:            fmt.Sprintf("func Process(x int) int { return x + %d }", id+2),
+			}
+			_, _, err := idx.UpsertChunk(ctx, child, emb)
+			errCh <- err
+		}(g)
+	}
+	for g := 0; g < 16; g++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent UpsertChunk failed: %v", err)
+		}
+	}
+	if err := idx.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	// Verify --kind declaration filter matches all declarations.
+	hits, err := idx.Search(ctx, "process", emb, SearchOptions{TopK: 5, DeclKind: "declaration"})
+	if err != nil || len(hits) == 0 {
+		t.Fatalf("Search with DeclKind=declaration failed: hits=%d err=%v", len(hits), err)
 	}
 }
 

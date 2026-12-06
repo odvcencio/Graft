@@ -8,6 +8,7 @@ import (
 	"github.com/odvcencio/graft/pkg/codegraph"
 	"github.com/odvcencio/graft/pkg/coord"
 	"github.com/odvcencio/graft/pkg/coordd"
+	"github.com/odvcencio/graft/pkg/repo"
 )
 
 const JSONSchemaVersion = 1
@@ -1306,4 +1307,33 @@ type JSONEntitySearchResult struct {
 	Kind     string `json:"kind"`
 	DeclKind string `json:"declKind"`
 	Key      string `json:"key"`
+}
+
+// JSONSemanticSearchOutput is the top-level JSON output for "graft grep --semantic --json".
+type JSONSemanticSearchOutput struct {
+	SchemaVersion int                         `json:"schemaVersion,omitempty"`
+	Query         string                      `json:"query"`
+	History       bool                        `json:"history"`
+	Results       []repo.SemanticSearchResult `json:"results"`
+}
+
+// JSONLogSemanticDriftOutput is the top-level JSON output for "graft log --semantic-drift --json".
+type JSONLogSemanticDriftOutput struct {
+	SchemaVersion int                          `json:"schemaVersion,omitempty"`
+	Commits       []JSONLogSemanticDriftCommit `json:"commits"`
+}
+
+// JSONLogSemanticDriftCommit describes per-commit semantic drift metadata in JSON form.
+type JSONLogSemanticDriftCommit struct {
+	Hash         string                  `json:"hash"`
+	ShortHash    string                  `json:"shortHash"`
+	Author       string                  `json:"author"`
+	Date         string                  `json:"date"`
+	Timestamp    int64                   `json:"timestamp"`
+	Message      string                  `json:"message"`
+	MaxDrift     float32                 `json:"maxDrift"`
+	AvgDrift     float32                 `json:"avgDrift"`
+	MinCosine    float32                 `json:"minCosine"`
+	ChangedCount int                     `json:"changedChunks"`
+	TopChunks    []repo.ChunkDriftDetail `json:"topChunks"`
 }
