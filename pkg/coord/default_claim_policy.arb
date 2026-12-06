@@ -6,7 +6,7 @@
 rule ProtectedEntity priority 0 {
     when {
         entity.protected == true
-        and attempt.mode == "editing"
+        and (claim_mode == "editing" or claim_mode == "body_edit" or claim_mode == "signature_edit")
     }
     then HardBlock {
         code: "protected_entity",
@@ -19,6 +19,7 @@ rule SameAgentClaim priority 5 {
     when {
         existing_claim.exists == true
         and existing_claim.same_agent == true
+        and (claim_mode != "signature_edit" or caller_impact_count == 0)
     }
     then Allow {
         code: "same_agent",
@@ -31,7 +32,7 @@ rule ActiveConflictHardBlock priority 10 {
     when {
         existing_claim.exists == true
         and existing_claim.same_agent == false
-        and existing_claim.mode == "editing"
+        and (existing_claim.mode == "editing" or existing_claim.mode == "body_edit" or existing_claim.mode == "signature_edit")
         and owner.alive == true
         and repo.conflict_mode == "hard_block"
     }
@@ -46,7 +47,7 @@ rule ActiveConflictSoftBlock priority 20 {
     when {
         existing_claim.exists == true
         and existing_claim.same_agent == false
-        and existing_claim.mode == "editing"
+        and (existing_claim.mode == "editing" or existing_claim.mode == "body_edit" or existing_claim.mode == "signature_edit")
         and owner.alive == true
         and repo.conflict_mode == "soft_block"
     }
@@ -61,7 +62,7 @@ rule ActiveConflictAdvisory priority 30 {
     when {
         existing_claim.exists == true
         and existing_claim.same_agent == false
-        and existing_claim.mode == "editing"
+        and (existing_claim.mode == "editing" or existing_claim.mode == "body_edit" or existing_claim.mode == "signature_edit")
         and owner.alive == true
         and repo.conflict_mode == "advisory"
     }
@@ -76,12 +77,61 @@ rule StaleConflict priority 40 {
     when {
         existing_claim.exists == true
         and existing_claim.same_agent == false
-        and existing_claim.mode == "editing"
+        and (existing_claim.mode == "editing" or existing_claim.mode == "body_edit" or existing_claim.mode == "signature_edit")
         and owner.alive == false
     }
     then ReclaimSuggested {
         code: "stale_claim_owner",
         reason: "existing claim owner appears stale",
+        require_force: false,
+    }
+}
+
+rule SignatureEditCallerImpactHardBlock priority 50 {
+    when {
+        claim_mode == "signature_edit"
+        and caller_impact_count > 0
+        and repo.conflict_mode == "hard_block"
+    }
+    then HardBlock {
+        code: "signature_caller_impact",
+        reason: "signature edit impacts active caller leases",
+        require_force: false,
+    }
+}
+
+rule SignatureEditCallerImpactSoftBlock priority 55 {
+    when {
+        claim_mode == "signature_edit"
+        and caller_impact_count > 0
+        and repo.conflict_mode == "soft_block"
+    }
+    then SoftBlock {
+        code: "signature_caller_impact",
+        reason: "signature edit impacts active caller leases",
+        require_force: true,
+    }
+}
+
+rule SignatureEditCallerImpactAdvisory priority 60 {
+    when {
+        claim_mode == "signature_edit"
+        and caller_impact_count > 0
+    }
+    then Advisory {
+        code: "signature_caller_impact",
+        reason: "signature edit impacts active caller leases",
+        require_force: false,
+    }
+}
+
+rule IntentCollisionAdvisory priority 70 {
+    when {
+        intent_collision_score >= 0.80
+    }
+    then Advisory {
+        code: "intent_collision",
+        reason: "semantically overlapping intent active with another agent",
         require_force: false,
     }
 }

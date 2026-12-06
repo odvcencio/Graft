@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/odvcencio/graft/pkg/coord"
@@ -83,6 +84,10 @@ type Daemon struct {
 	repo  *repo.Repo
 	coord *coord.Coordinator
 	opts  Options
+
+	speculativeMu       sync.Mutex
+	speculative         *SpeculativeMergeMatrix
+	publishedCollisions map[string]struct{}
 }
 
 func New(r *repo.Repo, c *coord.Coordinator, opts Options) *Daemon {
@@ -92,11 +97,124 @@ func New(r *repo.Repo, c *coord.Coordinator, opts Options) *Daemon {
 	if opts.SnapshotFileLimit <= 0 {
 		opts.SnapshotFileLimit = 256
 	}
-	return &Daemon{
-		repo:  r,
-		coord: c,
-		opts:  opts,
+	matrix := NewSpeculativeMergeMatrix(r, nil)
+	if baseTree, err := resolveHeadTreeHash(r); err == nil && baseTree != "" {
+		matrix.SetBaseTree(baseTree)
 	}
+	return &Daemon{
+		repo:                r,
+		coord:               c,
+		opts:                opts,
+		speculative:         matrix,
+		publishedCollisions: make(map[string]struct{}),
+	}
+}
+
+// SpeculativeMatrix returns the daemon's continuous speculative merge matrix,
+// initializing it lazily if needed.
+func (d *Daemon) SpeculativeMatrix() *SpeculativeMergeMatrix {
+	d.speculativeMu.Lock()
+	defer d.speculativeMu.Unlock()
+	if d.speculative == nil {
+		d.speculative = NewSpeculativeMergeMatrix(d.repo, nil)
+		if baseTree, err := resolveHeadTreeHash(d.repo); err == nil && baseTree != "" {
+			d.speculative.SetBaseTree(baseTree)
+		}
+	}
+	if d.publishedCollisions == nil {
+		d.publishedCollisions = make(map[string]struct{})
+	}
+	return d.speculative
+}
+
+// ReportAgentDraftTree updates agentID's latest draft tree in the speculative
+// merge matrix and publishes deduplicated collision advisories to the coord feed.
+func (d *Daemon) ReportAgentDraftTree(agentID string, treeHash object.Hash) ([]SpeculativeCollision, error) {
+	matrix := d.SpeculativeMatrix()
+	if matrix.BaseTree() == "" {
+		if baseTree, err := resolveHeadTreeHash(d.repo); err == nil && baseTree != "" {
+			matrix.SetBaseTree(baseTree)
+		}
+	}
+
+	collisions, err := matrix.UpdateAgentDraft(agentID, treeHash)
+	if err != nil {
+		return nil, err
+	}
+
+	snap := matrix.Snapshot()
+	activeIDs := make(map[string]struct{}, len(snap.Collisions))
+	for _, c := range snap.Collisions {
+		activeIDs[c.ID] = struct{}{}
+	}
+
+	var toPublish []SpeculativeCollision
+	d.speculativeMu.Lock()
+	if d.publishedCollisions == nil {
+		d.publishedCollisions = make(map[string]struct{})
+	}
+	for id := range d.publishedCollisions {
+		if _, stillActive := activeIDs[id]; !stillActive {
+			delete(d.publishedCollisions, id)
+		}
+	}
+	for _, c := range collisions {
+		if _, seen := d.publishedCollisions[c.ID]; seen {
+			continue
+		}
+		d.publishedCollisions[c.ID] = struct{}{}
+		toPublish = append(toPublish, cloneSpeculativeCollision(c))
+	}
+	d.speculativeMu.Unlock()
+
+	if d.coord != nil && len(toPublish) > 0 {
+		reportingAgent := strings.TrimSpace(agentID)
+		if reportingAgent == "" {
+			reportingAgent = "coordd"
+		}
+		agentName := reportingAgent
+		if agent, err := d.coord.GetAgent(reportingAgent); err == nil && agent != nil && agent.Name != "" {
+			agentName = agent.Name
+		}
+		for _, c := range toPublish {
+			detail := map[string]any{
+				"collision_id": c.ID,
+				"kind":         string(c.Kind),
+				"base_tree":    string(c.BaseTree),
+				"agent_a":      c.AgentA,
+				"agent_b":      c.AgentB,
+				"tree_a":       string(c.TreeA),
+				"tree_b":       string(c.TreeB),
+				"message":      c.Message,
+			}
+			if len(c.ConflictingPaths) > 0 {
+				detail["conflicting_paths"] = append([]string(nil), c.ConflictingPaths...)
+			}
+			if len(c.EntityConflicts) > 0 {
+				detail["entity_conflicts"] = c.EntityConflicts
+			}
+			if c.SemanticDuplicate != nil {
+				detail["semantic_duplicate"] = c.SemanticDuplicate
+			}
+			if c.CrossFileMove != nil {
+				detail["cross_file_move"] = c.CrossFileMove
+			}
+			if err := d.coord.AppendFeed(coord.FeedEvent{
+				Event:     "speculative_collision",
+				AgentID:   reportingAgent,
+				AgentName: agentName,
+				Detail:    detail,
+				Source:    "coordd",
+			}); err != nil {
+				d.speculativeMu.Lock()
+				delete(d.publishedCollisions, c.ID)
+				d.speculativeMu.Unlock()
+				return collisions, fmt.Errorf("publish speculative collision to coord feed: %w", err)
+			}
+		}
+	}
+
+	return collisions, nil
 }
 
 func BaseDir(graftDir string) string {
@@ -491,10 +609,7 @@ func (d *Daemon) collectState() (*State, []repo.StatusEntry, error) {
 	}
 	worktree := summarizeWorktree(statusEntries)
 
-	feedHead := ""
-	if h, err := d.repo.ResolveRef("refs/coord/feed/head"); err == nil {
-		feedHead = string(h)
-	}
+	feedHead := collectFeedHeadDigest(d.repo)
 
 	return &State{
 		ActiveAgentID: activeAgentID,
@@ -507,6 +622,66 @@ func (d *Daemon) collectState() (*State, []repo.StatusEntry, error) {
 		PresenceCount: len(presence),
 		Worktree:      worktree,
 	}, statusEntries, nil
+}
+
+// collectFeedHeadDigest computes a deterministic fingerprint across all sharded
+// per-agent feed tips (refs/coord/feeds/*) plus the legacy refs/coord/feed/head
+// ref so Daemon.RunOnce reliably emits feed_advanced events for both layouts.
+func collectFeedHeadDigest(r *repo.Repo) string {
+	if r == nil {
+		return ""
+	}
+	tips := make(map[string]string)
+	if h, err := r.ResolveRef("refs/coord/feed/head"); err == nil && strings.TrimSpace(string(h)) != "" {
+		tips["refs/coord/feed/head"] = strings.TrimSpace(string(h))
+	}
+
+	refsBase := r.GraftDir
+	if r.CommonDir != "" {
+		refsBase = r.CommonDir
+	}
+	feedsDir := filepath.Join(refsBase, "refs", "coord", "feeds")
+	if entries, err := os.ReadDir(feedsDir); err == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || strings.HasSuffix(name, ".lock") || strings.HasPrefix(name, "_") {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(feedsDir, name))
+			if err != nil {
+				continue
+			}
+			hashStr := strings.TrimSpace(string(data))
+			if err := object.ValidateHash(hashStr); err != nil {
+				continue
+			}
+			tips["refs/coord/feeds/"+name] = hashStr
+		}
+	}
+
+	if len(tips) == 0 {
+		return ""
+	}
+	if len(tips) == 1 {
+		if legacy, ok := tips["refs/coord/feed/head"]; ok {
+			return legacy
+		}
+	}
+
+	keys := make([]string, 0, len(tips))
+	for k := range tips {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(tips[k])
+		b.WriteByte('\n')
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
 }
 
 func summarizeWorktree(entries []repo.StatusEntry) WorktreeSummary {

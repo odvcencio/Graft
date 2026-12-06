@@ -54,6 +54,7 @@ func newCoordCmd() *cobra.Command {
 	cmd.AddCommand(newCoordSessionsCmd(&jsonFlag))
 	cmd.AddCommand(newCoordPresenceCmd(&jsonFlag))
 	cmd.AddCommand(newCoordReadingCmd(&jsonFlag))
+	cmd.AddCommand(newCoordDecomposeCmd(&jsonFlag))
 
 	return cmd
 }
@@ -776,7 +777,7 @@ func newCoordCheckCmd(jsonFlag *bool) *cobra.Command {
 			if activeID != "" {
 				// Check if any of our agent's potential claims conflict
 				for _, cl := range claims {
-					if cl.Agent != activeID && cl.Mode == coord.ClaimEditing {
+					if cl.Agent != activeID && coord.IsWriteClaimMode(cl.Mode) {
 						req := coord.ClaimRequest{
 							EntityKey: cl.EntityKey,
 							File:      cl.File,

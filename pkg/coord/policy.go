@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -33,7 +34,9 @@ type ClaimPolicyInput struct {
 }
 
 type ClaimPolicyAttempt struct {
-	Mode string `json:"mode"`
+	Mode                 ClaimMode `json:"mode"`
+	CallerImpactCount    int       `json:"caller_impact_count,omitempty"`
+	IntentCollisionScore float64   `json:"intent_collision_score,omitempty"`
 }
 
 type ClaimPolicyRepo struct {
@@ -197,8 +200,20 @@ func (c *Coordinator) InspectClaimDecisionWithExisting(agentID string, req Claim
 	return c.inspectClaimDecision(agentID, req, existing)
 }
 
+func (c *Coordinator) evaluateClaimDecisionWithSignals(agentID string, req ClaimRequest, existing *ClaimInfo, callerImpactCount int, intentCollisionScore float64) (*ClaimPolicyDecision, error) {
+	ctx, err := c.inspectClaimDecisionWithSignals(agentID, req, existing, &callerImpactCount, &intentCollisionScore)
+	if err != nil {
+		return nil, err
+	}
+	return ctx.Decision, nil
+}
+
 func (c *Coordinator) inspectClaimDecision(agentID string, req ClaimRequest, existing *ClaimInfo) (*ClaimDecisionContext, error) {
-	input, err := c.claimPolicyInput(agentID, req, existing)
+	return c.inspectClaimDecisionWithSignals(agentID, req, existing, nil, nil)
+}
+
+func (c *Coordinator) inspectClaimDecisionWithSignals(agentID string, req ClaimRequest, existing *ClaimInfo, callerImpactCount *int, intentCollisionScore *float64) (*ClaimDecisionContext, error) {
+	input, err := c.claimPolicyInputWithSignals(agentID, req, existing, callerImpactCount, intentCollisionScore)
 	if err != nil {
 		return nil, err
 	}
@@ -214,6 +229,10 @@ func (c *Coordinator) inspectClaimDecision(agentID string, req ClaimRequest, exi
 }
 
 func (c *Coordinator) claimPolicyInput(agentID string, req ClaimRequest, existing *ClaimInfo) (ClaimPolicyInput, error) {
+	return c.claimPolicyInputWithSignals(agentID, req, existing, nil, nil)
+}
+
+func (c *Coordinator) claimPolicyInputWithSignals(agentID string, req ClaimRequest, existing *ClaimInfo, precomputedCallerImpact *int, precomputedIntentScore *float64) (ClaimPolicyInput, error) {
 	cfg, err := c.ReadRepoConfig()
 	if err != nil {
 		return ClaimPolicyInput{}, fmt.Errorf("read repo config: %w", err)
@@ -224,9 +243,48 @@ func (c *Coordinator) claimPolicyInput(agentID string, req ClaimRequest, existin
 		conflictMode = c.Config.ConflictMode
 	}
 
+	mode := req.Mode
+	if mode == "" {
+		mode = ClaimEditing
+	}
+	req.Mode = mode
+
+	callerImpact := 0
+	if precomputedCallerImpact != nil {
+		callerImpact = *precomputedCallerImpact
+	}
+	intentScore := 0.0
+	if precomputedIntentScore != nil {
+		intentScore = *precomputedIntentScore
+	}
+
+	needCallerScan := precomputedCallerImpact == nil && req.Mode == ClaimSignatureEdit
+	needIntentScan := precomputedIntentScore == nil && (len(req.IntentTQ) > 0 || strings.TrimSpace(req.Intent) != "")
+
+	if needCallerScan || needIntentScan {
+		if activeClaims, listErr := c.ListClaims(); listErr == nil {
+			if needCallerScan {
+				callerImpact = len(c.findAffectedCallerClaims(agentID, req, activeClaims))
+			}
+			if needIntentScan {
+				intentTQ := req.IntentTQ
+				if len(intentTQ) == 0 && strings.TrimSpace(req.Intent) != "" {
+					if encoded, encErr := EncodeIntentTQ(req.Intent, req.File, req.EntityKey); encErr == nil {
+						intentTQ = encoded
+					}
+				}
+				if len(intentTQ) > 0 {
+					intentScore = float64(maxIntentSimilarity(intentTQ, agentID, activeClaims))
+				}
+			}
+		}
+	}
+
 	input := ClaimPolicyInput{
 		Attempt: ClaimPolicyAttempt{
-			Mode: req.Mode,
+			Mode:                 req.Mode,
+			CallerImpactCount:    callerImpact,
+			IntentCollisionScore: intentScore,
 		},
 		Repo: ClaimPolicyRepo{
 			ConflictMode: conflictMode,
@@ -234,7 +292,7 @@ func (c *Coordinator) claimPolicyInput(agentID string, req ClaimRequest, existin
 		Entity: ClaimPolicyEntity{
 			Key:       req.EntityKey,
 			File:      req.File,
-			Protected: req.Mode == ClaimEditing && c.IsEntityProtected(req.EntityKey),
+			Protected: IsWriteClaimMode(req.Mode) && c.IsEntityProtected(req.EntityKey),
 		},
 	}
 
@@ -261,8 +319,14 @@ func (c *Coordinator) claimPolicyInput(agentID string, req ClaimRequest, existin
 
 func (in ClaimPolicyInput) toMap() map[string]any {
 	return map[string]any{
+		"claim_mode":             in.Attempt.Mode,
+		"caller_impact_count":    in.Attempt.CallerImpactCount,
+		"intent_collision_score": in.Attempt.IntentCollisionScore,
 		"attempt": map[string]any{
-			"mode": in.Attempt.Mode,
+			"mode":                   in.Attempt.Mode,
+			"claim_mode":             in.Attempt.Mode,
+			"caller_impact_count":    in.Attempt.CallerImpactCount,
+			"intent_collision_score": in.Attempt.IntentCollisionScore,
 		},
 		"repo": map[string]any{
 			"conflict_mode": in.Repo.ConflictMode,
