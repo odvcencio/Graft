@@ -2,14 +2,20 @@ package coord
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+
+	"github.com/odvcencio/graft/pkg/codegraph"
 )
 
 // AnalyzeImpact computes cross-repo impact for a set of entity changes.
-// It combines the workspace graph, export index, xref indices from
-// downstream repos, and the claim registry to determine which workspaces
-// and agents are affected by the changes.
+// It combines the Go go.mod workspace dependency graph, the Layer 1
+// 206-language FederatedGraph cross-reference engine, export indices, and the
+// claim registry to determine which workspaces and agents are affected by the
+// changes — across Go, TypeScript, Python, Rust, Java, and all other supported
+// languages, even when workspaces have no go.mod.
 //
 // workspaces maps workspace name -> absolute directory path.
 func (c *Coordinator) AnalyzeImpact(changes []EntityChange, workspaces map[string]string) (*ImpactReport, error) {
@@ -21,102 +27,154 @@ func (c *Coordinator) AnalyzeImpact(changes []EntityChange, workspaces map[strin
 		return report, nil
 	}
 
-	// 1. Build workspace dependency graph.
-	graph, err := BuildWorkspaceGraph(workspaces)
-	if err != nil {
-		return nil, fmt.Errorf("build workspace graph: %w", err)
-	}
-
-	// 2. Load the export index to identify which changes affect public API.
-	exportIdx, err := c.LoadExportIndex()
-	if err != nil {
-		// No export index -- build one from current HEAD.
-		exportIdx, err = BuildExportIndex(c.Repo)
-		if err != nil {
-			return nil, fmt.Errorf("build export index: %w", err)
+	// 1. Build Go go.mod workspace dependency graph for workspaces that have go.mod.
+	goWorkspaces := make(map[string]string)
+	for wsName, wsPath := range workspaces {
+		if _, err := os.Stat(filepath.Join(wsPath, "go.mod")); err == nil {
+			goWorkspaces[wsName] = wsPath
 		}
 	}
+	var graph *WorkspaceGraph
+	if len(goWorkspaces) > 0 {
+		g, err := BuildWorkspaceGraph(goWorkspaces)
+		if err != nil {
+			return nil, fmt.Errorf("build workspace graph: %w", err)
+		}
+		graph = g
+	}
+
+	// 2. Build the Layer 1 multi-language FederatedGraph across all workspaces.
+	fedGraph, _ := codegraph.BuildFederatedGraph(workspaces)
 
 	// 3. Determine the current workspace name by matching our repo dir.
 	currentWorkspace := identifyCurrentWorkspace(c.Repo.RootDir, workspaces)
 
-	// 4. Identify which changes affect exported entities.
-	var affectedExportKeys []string
+	// 4. Load the export index to identify which changes affect public API.
+	exportIdx, err := c.LoadExportIndex()
+	if err != nil {
+		// No saved export index -- build one from current HEAD if available.
+		exportIdx, err = BuildExportIndex(c.Repo)
+		if err != nil {
+			if fedGraph != nil && fedGraph.Repos[currentWorkspace] != nil && fedGraph.Repos[currentWorkspace].Exports != nil {
+				exportIdx = fedGraph.Repos[currentWorkspace].Exports
+			} else {
+				return nil, fmt.Errorf("build export index: %w", err)
+			}
+		}
+	}
+	var fedCurrentExports *ExportIndex
+	if fedGraph != nil && fedGraph.Repos[currentWorkspace] != nil {
+		fedCurrentExports = fedGraph.Repos[currentWorkspace].Exports
+	}
+
+	// 5. Identify which changes affect exported entities.
+	var exportedChanges []EntityChange
 	for _, change := range changes {
-		if isExportedChange(change, exportIdx) {
-			affectedExportKeys = append(affectedExportKeys, change.Key)
+		if isExportedChange(change, exportIdx) || (fedCurrentExports != nil && isExportedInIndex(change, fedCurrentExports)) {
+			exportedChanges = append(exportedChanges, change)
 		}
 	}
 
-	if len(affectedExportKeys) == 0 {
+	if len(exportedChanges) == 0 {
 		// No exported entities changed -- no cross-repo impact.
 		return report, nil
 	}
 
-	// 5. Find downstream workspaces.
-	downstreamNames := graph.DependentsOf(currentWorkspace)
-	if len(downstreamNames) == 0 {
-		return report, nil
+	// Accumulate callers per downstream workspace in a set for deterministic dedup.
+	wsCallers := make(map[string]map[string]struct{})
+	addCaller := func(wsName, caller string) {
+		if wsName == "" || wsName == currentWorkspace || caller == "" {
+			return
+		}
+		if wsCallers[wsName] == nil {
+			wsCallers[wsName] = make(map[string]struct{})
+		}
+		wsCallers[wsName][caller] = struct{}{}
 	}
 
-	// 6. Get the module path of the current workspace (for qualified name lookup).
-	currentModulePath := ""
-	gomodPath := filepath.Join(c.Repo.RootDir, "go.mod")
-	if deps, err := ParseGoModDeps(gomodPath); err == nil {
-		currentModulePath = deps.Module
-	}
-
-	// 7. For each downstream workspace, load or build its xref index
-	// and find callers of the changed exports.
-	for _, wsName := range downstreamNames {
-		wsPath, ok := workspaces[wsName]
-		if !ok {
-			continue
-		}
-
-		// Determine the downstream module path.
-		wsModulePath := ""
-		wsGomod := filepath.Join(wsPath, "go.mod")
-		if deps, err := ParseGoModDeps(wsGomod); err == nil {
-			wsModulePath = deps.Module
-		}
-
-		xrefIdx, err := BuildXrefIndex(wsPath, wsModulePath)
-		if err != nil {
-			continue // skip workspaces we can't scan
-		}
-
-		var callers []string
-
-		for _, change := range changes {
-			if !isExportedChange(change, exportIdx) {
-				continue
+	// 6. Pass 1: Go go.mod dependency graph xrefs (preserves exact existing Go behavior).
+	if graph != nil {
+		downstreamNames := graph.DependentsOf(currentWorkspace)
+		if len(downstreamNames) > 0 {
+			currentModulePath := ""
+			gomodPath := filepath.Join(c.Repo.RootDir, "go.mod")
+			if deps, err := ParseGoModDeps(gomodPath); err == nil {
+				currentModulePath = deps.Module
 			}
 
-			// Build qualified names to look up in xref index.
-			qualNames := buildQualifiedNames(change, exportIdx, currentModulePath)
-			for _, qn := range qualNames {
-				if sites, ok := xrefIdx.Refs[qn]; ok {
-					for _, site := range sites {
-						caller := fmt.Sprintf("%s:%s:%d", site.File, site.Entity, site.Line)
-						callers = append(callers, caller)
+			for _, wsName := range downstreamNames {
+				wsPath, ok := workspaces[wsName]
+				if !ok {
+					continue
+				}
+
+				wsModulePath := ""
+				wsGomod := filepath.Join(wsPath, "go.mod")
+				if deps, err := ParseGoModDeps(wsGomod); err == nil {
+					wsModulePath = deps.Module
+				}
+
+				xrefIdx, err := BuildXrefIndex(wsPath, wsModulePath)
+				if err != nil {
+					continue // skip workspaces we can't scan
+				}
+
+				for _, change := range exportedChanges {
+					qualNames := buildQualifiedNames(change, exportIdx, currentModulePath)
+					for _, qn := range qualNames {
+						if sites, ok := xrefIdx.Refs[qn]; ok {
+							for _, site := range sites {
+								caller := fmt.Sprintf("%s:%s:%d", site.File, site.Entity, site.Line)
+								addCaller(wsName, caller)
+							}
+						}
 					}
 				}
 			}
 		}
+	}
 
-		if len(callers) == 0 {
+	// 7. Pass 2: Multi-language FederatedGraph cross-repo callers (TypeScript,
+	// Python, Rust, Java, Go, etc. — even without go.mod).
+	if fedGraph != nil {
+		for _, change := range exportedChanges {
+			symName := extractNameFromKey(change.Key)
+			if symName == "" {
+				continue
+			}
+			hits := fedGraph.FindCrossRepoCallers(currentWorkspace, symName)
+			for _, hit := range hits {
+				caller := fmt.Sprintf("%s:%s:%d", hit.File, hit.Entity, hit.Line)
+				addCaller(hit.TargetRepo, caller)
+			}
+		}
+	}
+
+	// 8. Build deterministic WorkspaceImpact entries and check affected agents.
+	wsNames := make([]string, 0, len(wsCallers))
+	for wsName := range wsCallers {
+		wsNames = append(wsNames, wsName)
+	}
+	sort.Strings(wsNames)
+
+	for _, wsName := range wsNames {
+		callerSet := wsCallers[wsName]
+		if len(callerSet) == 0 {
 			continue
 		}
+		callers := make([]string, 0, len(callerSet))
+		for caller := range callerSet {
+			callers = append(callers, caller)
+		}
+		sort.Strings(callers)
 
 		impact := WorkspaceImpact{
 			Callers: callers,
 		}
 
-		// 8. Check if any agents in the downstream workspace are editing
-		// entities that are callers of the changed exports.
 		affectedAgents := c.findAffectedAgents(callers)
 		if len(affectedAgents) > 0 {
+			sort.Strings(affectedAgents)
 			impact.AgentsAffected = affectedAgents
 		}
 
@@ -146,6 +204,22 @@ func identifyCurrentWorkspace(repoDir string, workspaces map[string]string) stri
 	return filepath.Base(absRepo)
 }
 
+// isExportedInIndex reports whether change matches a symbol explicitly present
+// in exportIdx (without applying Go-only uppercase heuristics).
+func isExportedInIndex(change EntityChange, exportIdx *ExportIndex) bool {
+	if exportIdx == nil {
+		return false
+	}
+	for _, pkgEntities := range exportIdx.Packages {
+		for key := range pkgEntities {
+			if matchesEntityKey(change.Key, key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // isExportedChange checks if an entity change affects an exported symbol
 // by looking it up in the export index.
 func isExportedChange(change EntityChange, exportIdx *ExportIndex) bool {
@@ -153,13 +227,8 @@ func isExportedChange(change EntityChange, exportIdx *ExportIndex) bool {
 		return false
 	}
 
-	// Try to match the change against any package's exported entities.
-	for _, pkgEntities := range exportIdx.Packages {
-		for key := range pkgEntities {
-			if matchesEntityKey(change.Key, key) {
-				return true
-			}
-		}
+	if isExportedInIndex(change, exportIdx) {
+		return true
 	}
 
 	// Fallback: check if the entity name looks exported (starts with uppercase).
