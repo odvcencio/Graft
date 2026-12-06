@@ -25,6 +25,7 @@ func TestLayer1NeverImportsLayer2Coord(t *testing.T) {
 		"pkg/diff",
 		"pkg/merge",
 		"pkg/codegraph",
+		"pkg/tqindex",
 		"pkg/gitbridge",
 		"pkg/remote",
 		"pkg/repo",

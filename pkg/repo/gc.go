@@ -51,5 +51,12 @@ func (r *Repo) gc() (*object.GCSummary, error) {
 		return summary, fmt.Errorf("gc: write commit graph: %w", err)
 	}
 
+	// Emit a matching .gtqv TurboQuant vector sidecar alongside the new packfile.
+	if summary != nil && summary.PackFile != "" {
+		if err := r.writePackVectorSidecar(summary.PackFile); err != nil {
+			return summary, fmt.Errorf("gc: write pack vector sidecar: %w", err)
+		}
+	}
+
 	return summary, nil
 }

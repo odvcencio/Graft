@@ -86,6 +86,9 @@ func (r *Repo) VerifyIntegrity() *RepositoryIntegrityReport {
 	for _, d := range r.coordFeedDiagnostics() {
 		report.add(d)
 	}
+	for _, d := range r.vectorIndexDiagnostics() {
+		report.add(d)
+	}
 
 	sort.SliceStable(report.Diagnostics, func(i, j int) bool {
 		si, sj := severityRank(report.Diagnostics[i].Severity), severityRank(report.Diagnostics[j].Severity)

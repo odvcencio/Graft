@@ -1,6 +1,7 @@
 package repo
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/odvcencio/graft/pkg/entity"
 	"github.com/odvcencio/graft/pkg/object"
+	"github.com/odvcencio/graft/pkg/tqindex"
 )
 
 type entityLocator struct {
@@ -18,6 +20,7 @@ type entityLocator struct {
 
 type trackedEntity struct {
 	Locator       entityLocator
+	Name          string
 	Kind          entity.EntityKind
 	DeclKind      string
 	Receiver      string
@@ -25,8 +28,10 @@ type trackedEntity struct {
 	SignatureHash string
 	SkeletonHash  string
 	BodyHash      string
+	Body          string
 	BodyLen       int
 	BodyLines     int
+	vec           []float32
 }
 
 type commitEntityCache struct {
@@ -98,14 +103,19 @@ func (r *Repo) entitiesAtPath(cache *commitEntityCache, commitHash object.Hash, 
 		el = extracted
 	}
 
+	el = entity.CollapseSubChunks(el, nil)
 	entities := make([]trackedEntity, 0, len(el.Entities))
 	for i := range el.Entities {
 		ent := el.Entities[i]
+		if ent.IsSubChunk() {
+			continue
+		}
 		entities = append(entities, trackedEntity{
 			Locator: entityLocator{
 				Path: relPath,
 				Key:  ent.IdentityKey(),
 			},
+			Name:          ent.Name,
 			Kind:          ent.Kind,
 			DeclKind:      ent.DeclKind,
 			Receiver:      ent.Receiver,
@@ -113,6 +123,7 @@ func (r *Repo) entitiesAtPath(cache *commitEntityCache, commitHash object.Hash, 
 			SignatureHash: ent.SignatureHash,
 			SkeletonHash:  ent.SkeletonHash,
 			BodyHash:      ent.BodyHash,
+			Body:          string(ent.Body),
 			BodyLen:       len(strings.TrimSpace(string(ent.Body))),
 			BodyLines:     strings.Count(string(ent.Body), "\n") + 1,
 		})
@@ -140,7 +151,7 @@ func (r *Repo) findEntityByLocator(cache *commitEntityCache, commitHash object.H
 	return nil, false, nil
 }
 
-func (r *Repo) resolveParentEntity(current *trackedEntity, parentHash object.Hash, parentCache *commitEntityCache, changedPaths []string) (*trackedEntity, bool, error) {
+func (r *Repo) resolveParentEntity(current *trackedEntity, parentHash object.Hash, parentCache *commitEntityCache, changedPaths []string, currentCache ...*commitEntityCache) (*trackedEntity, bool, error) {
 	if current == nil {
 		return nil, false, nil
 	}
@@ -157,6 +168,27 @@ func (r *Repo) resolveParentEntity(current *trackedEntity, parentHash object.Has
 		return nil, false, nil
 	}
 
+	var curCache *commitEntityCache
+	if len(currentCache) > 0 {
+		curCache = currentCache[0]
+	}
+	collectChildLocators := func(paths []string) map[entityLocator]bool {
+		if curCache == nil {
+			return nil
+		}
+		out := make(map[entityLocator]bool)
+		for _, p := range paths {
+			ents, exists, lErr := r.entitiesAtPath(curCache, "", p)
+			if lErr != nil || !exists {
+				continue
+			}
+			for i := range ents {
+				out[ents[i].Locator] = true
+			}
+		}
+		return out
+	}
+
 	samePathEntities, samePathExists, err := r.entitiesAtPath(parentCache, parentHash, current.Locator.Path)
 	if err != nil {
 		return nil, false, err
@@ -169,6 +201,10 @@ func (r *Repo) resolveParentEntity(current *trackedEntity, parentHash object.Has
 			return match, true, nil
 		}
 		if match, ok := uniqueSignatureContinuityMatch(samePathEntities, current); ok {
+			return match, true, nil
+		}
+		exclude := collectChildLocators([]string{current.Locator.Path})
+		if match, ok := uniqueSemanticContinuityMatch(samePathEntities, current, exclude); ok {
 			return match, true, nil
 		}
 	}
@@ -215,8 +251,88 @@ func (r *Repo) resolveParentEntity(current *trackedEntity, parentHash object.Has
 	if match, ok := uniqueSignatureContinuityMatch(candidates, current); ok {
 		return match, true, nil
 	}
+	excludeCross := collectChildLocators(candidatePaths)
+	if match, ok := uniqueSemanticContinuityMatch(candidates, current, excludeCross); ok {
+		return match, true, nil
+	}
 
 	return nil, false, nil
+}
+
+const (
+	semanticContinuityMinCosine float32 = 0.82
+	semanticContinuityMinMargin float32 = 0.05
+)
+
+func (t *trackedEntity) semanticVec(ctx context.Context, emb tqindex.Embedder) ([]float32, error) {
+	if len(t.vec) > 0 {
+		return t.vec, nil
+	}
+	// Embed with Path="" so shared directory/file names never inflate cosine similarity.
+	v, err := emb.EmbedChunk(ctx, tqindex.ChunkInput{
+		IdentityKey: t.Locator.Key,
+		Name:        t.Name,
+		DeclKind:    t.DeclKind,
+		Signature:   t.Signature,
+		Body:        t.Body,
+	})
+	if err != nil {
+		return nil, err
+	}
+	t.vec = v
+	return v, nil
+}
+
+func uniqueSemanticContinuityMatch(candidates []trackedEntity, current *trackedEntity, excludeLocators map[entityLocator]bool) (*trackedEntity, bool) {
+	if current == nil || len(candidates) == 0 || current.Body == "" {
+		return nil, false
+	}
+	// Guard against false-positive semantic matches on trivial boilerplate functions.
+	if current.BodyLen < 64 && current.BodyLines < 3 {
+		return nil, false
+	}
+	emb := tqindex.NewStructuralEmbedder()
+	ctx := context.Background()
+	curVec, err := current.semanticVec(ctx, emb)
+	if err != nil {
+		return nil, false
+	}
+
+	bestIdx := -1
+	bestCos := float32(-1)
+	secondCos := float32(-1)
+	for i := range candidates {
+		cand := &candidates[i]
+		if !declarationContinuityComparable(*cand, current) || cand.Body == "" {
+			continue
+		}
+		if cand.BodyLen < 64 && cand.BodyLines < 3 {
+			continue
+		}
+		if excludeLocators != nil && excludeLocators[cand.Locator] {
+			continue
+		}
+		candVec, err := cand.semanticVec(ctx, emb)
+		if err != nil {
+			continue
+		}
+		_, cos := tqindex.ComputeDrift(curVec, candVec)
+		if cos > bestCos {
+			secondCos = bestCos
+			bestCos = cos
+			bestIdx = i
+		} else if cos > secondCos {
+			secondCos = cos
+		}
+	}
+	if bestIdx < 0 || bestCos < semanticContinuityMinCosine {
+		return nil, false
+	}
+	if secondCos >= semanticContinuityMinCosine && bestCos-secondCos < semanticContinuityMinMargin {
+		return nil, false
+	}
+	match := candidates[bestIdx]
+	return &match, true
 }
 
 func uniqueBodyContinuityMatch(candidates []trackedEntity, current *trackedEntity) (*trackedEntity, bool) {

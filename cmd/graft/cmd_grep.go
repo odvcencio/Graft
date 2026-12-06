@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"math"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -20,6 +22,10 @@ func newGrepCmd() *cobra.Command {
 	var rewrite string
 	var sexp bool
 	var history bool
+	var semantic bool
+	var fastScan bool
+	var topK int
+	var minScore float32
 	var since string
 	var until string
 	var maxCommits int
@@ -54,13 +60,43 @@ The -i and -F flags only apply to line mode (--line) and are silently
 ignored in structural mode.`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// --kind without --entity is an error.
-			if kindFilter != "" && !entityMode {
-				return fmt.Errorf("--kind requires --entity")
+			if semantic {
+				if lineMode {
+					return fmt.Errorf("--semantic cannot be used with --line")
+				}
+				if structural {
+					return fmt.Errorf("--semantic cannot be used with --structural")
+				}
+				if entityMode {
+					return fmt.Errorf("--semantic cannot be used with --entity")
+				}
+				if rewrite != "" {
+					return fmt.Errorf("--semantic cannot be used with --rewrite")
+				}
+				if sexp {
+					return fmt.Errorf("--semantic cannot be used with --sexp")
+				}
+				if since != "" || until != "" {
+					return fmt.Errorf("--semantic cannot be used with --since or --until")
+				}
+				if len(args) > 2 {
+					return fmt.Errorf("--semantic accepts at most one path prefix argument")
+				}
+				if topK <= 0 {
+					return fmt.Errorf("--top must be positive, got %d", topK)
+				}
+				if math.IsNaN(float64(minScore)) || math.IsInf(float64(minScore), 0) || minScore < -1 || minScore > 1 {
+					return fmt.Errorf("--min-score must be a finite number in [-1, 1], got %v", minScore)
+				}
 			}
 
-			// --history is incompatible with --entity, --line, and --rewrite.
-			if history {
+			// --kind without --entity or --semantic is an error.
+			if kindFilter != "" && !entityMode && !semantic {
+				return fmt.Errorf("--kind requires --entity or --semantic")
+			}
+
+			// --history is incompatible with --entity, --line, and --rewrite (but compatible with --semantic).
+			if history && !semantic {
 				if entityMode {
 					return fmt.Errorf("--history cannot be used with --entity")
 				}
@@ -78,10 +114,15 @@ ignored in structural mode.`,
 			}
 
 			// Execution flow:
-			// 1. --history → history grep (structural across commits)
-			// 2. --entity  → entity search (unchanged)
-			// 3. --line    → line-level grep (unchanged)
-			// 4. default   → structural grep (new default)
+			// 0. --semantic -> TurboQuant semantic chunk search (HEAD or --history)
+			// 1. --history  -> history grep (structural across commits)
+			// 2. --entity   -> entity search (unchanged)
+			// 3. --line     -> line-level grep (unchanged)
+			// 4. default    -> structural grep (new default)
+			if semantic {
+				return runSemanticGrep(cmd, r, args, topK, minScore, fastScan, history, maxCommits, kindFilter, jsonOutput)
+			}
+
 			if history {
 				return runHistoryGrep(cmd, r, args, sexp, jsonOutput, since, until, maxCommits)
 			}
@@ -108,11 +149,58 @@ ignored in structural mode.`,
 	cmd.Flags().StringVar(&rewrite, "rewrite", "", "replacement template for structural rewrite mode")
 	cmd.Flags().BoolVar(&sexp, "sexp", false, "treat pattern as a raw tree-sitter S-expression")
 	cmd.Flags().BoolVar(&history, "history", false, "search across commit history instead of the working tree")
+	cmd.Flags().BoolVar(&semantic, "semantic", false, "semantic search over TurboQuant GTQV chunk vectors")
+	cmd.Flags().BoolVar(&fastScan, "fastscan", false, "use AVX2/NEON FastScan SIMD scoring for --semantic queries")
+	cmd.Flags().IntVar(&topK, "top", 10, "maximum semantic matches to return with --semantic")
+	cmd.Flags().Float32Var(&minScore, "min-score", 0, "minimum similarity score threshold for --semantic")
 	cmd.Flags().StringVar(&since, "since", "", "oldest ref boundary for --history (tag, branch, or commit)")
 	cmd.Flags().StringVar(&until, "until", "", "newest ref for --history (default: HEAD)")
 	cmd.Flags().IntVar(&maxCommits, "max-commits", 1000, "maximum number of commits to search with --history")
 
 	return cmd
+}
+
+func runSemanticGrep(cmd *cobra.Command, r *repo.Repo, args []string, topK int, minScore float32, fastScan, history bool, maxCommits int, kindFilter string, jsonOutput bool) error {
+	opts := repo.SemanticSearchOptions{
+		TopK:        topK,
+		MinScore:    minScore,
+		UseFastScan: fastScan,
+		History:     history,
+		MaxCommits:  maxCommits,
+		DeclKind:    kindFilter,
+	}
+	if len(args) > 1 {
+		prefix := filepath.ToSlash(filepath.Clean(args[1]))
+		if prefix == "." {
+			prefix = ""
+		}
+		opts.PathPrefix = strings.TrimPrefix(prefix, "./")
+	}
+
+	results, err := r.SemanticSearch(cmd.Context(), args[0], opts)
+	if err != nil {
+		return err
+	}
+
+	out := cmd.OutOrStdout()
+	if jsonOutput {
+		if results == nil {
+			results = []repo.SemanticSearchResult{}
+		}
+		return writeJSON(out, JSONSemanticSearchOutput{
+			Query:   args[0],
+			History: history,
+			Results: results,
+		})
+	}
+	for _, res := range results {
+		if res.CommitHash != "" {
+			fmt.Fprintf(out, "%.3f\t%s\t%s\t%s\t%s\n", res.Score, shortHash(res.CommitHash), res.Path, res.IdentityKey, res.Signature)
+		} else {
+			fmt.Fprintf(out, "%.3f\t%s\t%s\t%s\n", res.Score, res.Path, res.IdentityKey, res.Signature)
+		}
+	}
+	return nil
 }
 
 func runEntitySearch(cmd *cobra.Command, r *repo.Repo, args []string, caseInsensitive bool, kindFilter string, jsonOutput bool) error {
