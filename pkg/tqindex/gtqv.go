@@ -65,12 +65,13 @@ type SearchHit struct {
 // Index manages persisted TurboQuant chunk vectors in GTQV format alongside
 // lazy-built Matryoshka and AVX2/NEON FastScan in-memory corpora.
 type Index struct {
-	mu      sync.RWMutex
-	path    string
-	codec   *Codec
-	records map[object.Hash]*Record
-	pending map[object.Hash]*Record
-	dirty   bool
+	mu          sync.RWMutex
+	path        string
+	codec       *Codec
+	records     map[object.Hash]*Record
+	pending     map[object.Hash]*Record
+	sidecarOnly map[object.Hash]bool
+	dirty       bool
 
 	// Lazily rebuilt columnar search structures.
 	corpusBuilt bool
@@ -203,6 +204,7 @@ func (idx *Index) UpsertChunk(ctx context.Context, in ChunkInput, emb Embedder) 
 	var parentVec []float32
 	var parentTier uint8
 	hasParent := false
+	parentIsSidecar := false
 	if in.ParentChunkHash != "" {
 		if pRec, ok := idx.records[in.ParentChunkHash]; ok {
 			if pv, err := idx.reconstructLocked(in.ParentChunkHash, 0); err == nil && len(pv) == idx.codec.Dim() {
@@ -210,6 +212,7 @@ func (idx *Index) UpsertChunk(ctx context.Context, in ChunkInput, emb Embedder) 
 				copy(parentVec, pv)
 				parentTier = pRec.Tier
 				hasParent = true
+				parentIsSidecar = idx.sidecarOnly[in.ParentChunkHash]
 			}
 		}
 	}
@@ -225,11 +228,16 @@ func (idx *Index) UpsertChunk(ctx context.Context, in ChunkInput, emb Embedder) 
 	}
 
 	var rec *Record
-	// Only encode Delta-TQ residuals when parent and child share the same vector space (tier).
-	if hasParent && parentTier == actualTier {
+	// Only encode Delta-TQ residuals when parent and child share the same vector
+	// space (tier) AND the parent lives in the mutable primary index so that
+	// vectors.gtqv remains self-contained without duplicating sidecar records.
+	if hasParent && parentTier == actualTier && !parentIsSidecar {
 		rec, err = codec.EncodeLineage(in, actualTier, parentVec, vec)
 	} else {
 		rec, err = codec.EncodeKeyframe(in, actualTier, vec)
+		if err == nil && hasParent && parentTier == actualTier && parentIsSidecar {
+			rec.SemanticDrift, rec.CosineSim = ComputeDrift(parentVec, vec)
+		}
 	}
 	if err != nil {
 		return nil, false, err
@@ -248,6 +256,7 @@ func (idx *Index) UpsertChunk(ctx context.Context, in ChunkInput, emb Embedder) 
 	}
 	stored := cloneRecord(rec)
 	idx.records[stored.ChunkHash] = stored
+	delete(idx.sidecarOnly, stored.ChunkHash)
 	if idx.pending == nil {
 		idx.pending = make(map[object.Hash]*Record)
 	}
@@ -283,10 +292,12 @@ func (idx *Index) promoteDependentDeltasLocked(parentHash object.Hash) {
 		kf.SemanticDrift = child.SemanticDrift
 		kf.CosineSim = child.CosineSim
 		idx.records[h] = kf
-		if idx.pending == nil {
-			idx.pending = make(map[object.Hash]*Record)
+		if !idx.sidecarOnly[h] {
+			if idx.pending == nil {
+				idx.pending = make(map[object.Hash]*Record)
+			}
+			idx.pending[h] = cloneRecord(kf)
 		}
-		idx.pending[h] = cloneRecord(kf)
 	}
 }
 
@@ -298,6 +309,7 @@ func (idx *Index) UpsertRecord(rec *Record) {
 	idx.mu.Lock()
 	cp := cloneRecord(rec)
 	idx.records[cp.ChunkHash] = cp
+	delete(idx.sidecarOnly, cp.ChunkHash)
 	if idx.pending == nil {
 		idx.pending = make(map[object.Hash]*Record)
 	}
@@ -353,6 +365,8 @@ func (idx *Index) Save() error {
 	}()
 
 	// Merge any records written on disk by concurrent processes since Open.
+	// Read-only sidecar records (tracked in idx.sidecarOnly) are intentionally
+	// excluded so Save() never bloats vectors.gtqv with already-packed sidecars.
 	merged := make(map[object.Hash]*Record, len(idx.records))
 	if onDisk, readErr := os.ReadFile(idx.path); readErr == nil {
 		if diskCodec, diskRecs, parseErr := UnmarshalGTQV(onDisk); parseErr == nil && diskCodec.Seed == idx.codec.Seed && diskCodec.Dim() == idx.codec.Dim() {
@@ -362,6 +376,9 @@ func (idx *Index) Save() error {
 		}
 	}
 	for h, r := range idx.records {
+		if idx.sidecarOnly[h] {
+			continue
+		}
 		if existing, ok := merged[h]; !ok || r.Tier >= existing.Tier {
 			merged[h] = cloneRecord(r)
 		}
@@ -370,6 +387,36 @@ func (idx *Index) Save() error {
 		if existing, ok := merged[h]; !ok || r.Tier >= existing.Tier {
 			merged[h] = cloneRecord(r)
 		}
+	}
+
+	// Ensure every delta persisted into the primary file has its parent chain
+	// inside merged; promote any delta whose parent lives only in a sidecar to
+	// a self-contained keyframe so vectors.gtqv remains independently valid.
+	for h, r := range merged {
+		if !r.IsDelta {
+			continue
+		}
+		if _, hasParent := merged[r.ParentChunkHash]; hasParent {
+			continue
+		}
+		vec, recErr := idx.reconstructLocked(h, 0)
+		if recErr != nil {
+			continue
+		}
+		kf, encErr := idx.codec.EncodeKeyframe(ChunkInput{
+			ChunkHash:       r.ChunkHash,
+			ParentChunkHash: r.ParentChunkHash,
+			Path:            r.Path,
+			IdentityKey:     r.IdentityKey,
+			DeclKind:        r.DeclKind,
+			Signature:       r.Signature,
+		}, r.Tier, vec)
+		if encErr != nil {
+			continue
+		}
+		kf.SemanticDrift = r.SemanticDrift
+		kf.CosineSim = r.CosineSim
+		merged[h] = kf
 	}
 
 	recs := make([]*Record, 0, len(merged))
@@ -409,7 +456,21 @@ func (idx *Index) Save() error {
 		_ = dirF.Close()
 	}
 
-	idx.records = merged
+	// Preserve read-only sidecar records in memory so subsequent searches on
+	// this Index continue to see both primary and packed sidecar vectors.
+	nextRecords := make(map[object.Hash]*Record, len(merged)+len(idx.sidecarOnly))
+	for h, r := range merged {
+		nextRecords[h] = r
+		delete(idx.sidecarOnly, h)
+	}
+	for h := range idx.sidecarOnly {
+		if r, ok := idx.records[h]; ok {
+			nextRecords[h] = r
+		} else {
+			delete(idx.sidecarOnly, h)
+		}
+	}
+	idx.records = nextRecords
 	idx.pending = nil
 	idx.dirty = false
 	idx.corpusBuilt = false

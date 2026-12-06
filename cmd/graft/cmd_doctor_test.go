@@ -598,3 +598,174 @@ func doctorBundleProtocolHasCode(protocol JSONDoctorBundleProtocol, code string)
 	}
 	return false
 }
+
+func TestDoctorNextGenDiagnosticsV2AndSidecarsAndBwrapNonFatal(t *testing.T) {
+	dir := t.TempDir()
+	r, err := repo.Init(dir)
+	if err != nil {
+		t.Fatalf("repo.Init: %v", err)
+	}
+
+	src := `package demo
+
+func AuthenticateUser(user string, secret string) bool {
+	return len(user) > 0 && len(secret) > 0
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "auth.go"), []byte(src), 0o644); err != nil {
+		t.Fatalf("write auth.go: %v", err)
+	}
+	if err := r.Add([]string{"auth.go"}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if _, err := r.Commit("seed v2 repo", "Tester <test@example.com>"); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if _, err := r.GC(); err != nil {
+		t.Fatalf("GC: %v", err)
+	}
+
+	// Simulate missing bwrap to guarantee doctor emits an advisory warning without failing.
+	origLookPath := doctorLookPathBwrap
+	doctorLookPathBwrap = func(string) (string, error) {
+		return "", os.ErrNotExist
+	}
+	defer func() { doctorLookPathBwrap = origLookPath }()
+
+	restore := chdirForTest(t, dir)
+	defer restore()
+
+	// 1. --json output: verify v2 format, chunk_blobs.idx, GIDX v2 staging, GTQV primary+sidecar, and non-fatal bwrap warning.
+	var jsonOut bytes.Buffer
+	cmd := newDoctorCmd()
+	cmd.SilenceUsage = true
+	cmd.SetOut(&jsonOut)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"--json"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("doctor --json failed: %v\nraw: %s", err, jsonOut.String())
+	}
+
+	var res JSONDoctorNextGenOutput
+	if err := json.Unmarshal(jsonOut.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal next-gen doctor JSON: %v\nraw: %s", err, jsonOut.String())
+	}
+	if !res.OK {
+		t.Fatalf("OK = false, want true even without bwrap: %+v", res.Diagnostics)
+	}
+	if res.Storage == nil {
+		t.Fatal("Storage = nil, want populated next-gen storage health")
+	}
+	if res.Storage.RepositoryFormatVersion != 2 || res.Storage.FormatLabel != "v2" || !res.Storage.ChunkStoreEnabled {
+		t.Fatalf("unexpected format diagnostics: %+v", res.Storage)
+	}
+	if res.Storage.ChunkBlobIndex.Status != "ok" || res.Storage.ChunkBlobIndex.Entries == 0 {
+		t.Fatalf("unexpected chunk_blobs.idx status: %+v", res.Storage.ChunkBlobIndex)
+	}
+	if res.Storage.StagingIndex.Format != "gidx-v2" || !res.Storage.StagingIndex.Binary {
+		t.Fatalf("unexpected staging index diagnostics: %+v", res.Storage.StagingIndex)
+	}
+	if !res.Storage.VectorIndex.PrimaryPresent || !res.Storage.VectorIndex.PrimaryOK || res.Storage.VectorIndex.PrimaryRecords == 0 {
+		t.Fatalf("unexpected primary vector index diagnostics: %+v", res.Storage.VectorIndex)
+	}
+	if res.Storage.VectorIndex.PackSidecarCount == 0 || res.Storage.VectorIndex.PackSidecarRecords == 0 {
+		t.Fatalf("expected pack sidecar counts > 0, got %+v", res.Storage.VectorIndex)
+	}
+	if res.Bwrap == nil || res.Bwrap.Found {
+		t.Fatalf("expected bwrap unavailable in mocked probe, got %+v", res.Bwrap)
+	}
+	bwDiag, ok := doctorOutputDiagnostic(res.JSONDoctorOutput, "bwrap_unavailable")
+	if !ok || bwDiag.Severity != "warning" {
+		t.Fatalf("expected bwrap_unavailable warning diagnostic, got %+v", res.Diagnostics)
+	}
+
+	// 2. Human text output includes format, chunk_blobs.idx, staging index, vectors, and sandbox lines.
+	var textOut bytes.Buffer
+	cmdText := newDoctorCmd()
+	cmdText.SilenceUsage = true
+	cmdText.SetOut(&textOut)
+	cmdText.SetErr(io.Discard)
+	if err := cmdText.Execute(); err != nil {
+		t.Fatalf("doctor text failed: %v\nraw: %s", err, textOut.String())
+	}
+	rawText := textOut.String()
+	for _, want := range []string{
+		"format: v2 (chunk_store=true), chunk_blobs.idx: ok",
+		"staging index: gidx-v2",
+		"vectors (GTQV): primary ok",
+		"sandbox (bwrap): unavailable",
+	} {
+		if !strings.Contains(rawText, want) {
+			t.Fatalf("doctor text missing %q:\n%s", want, rawText)
+		}
+	}
+
+	// 3. --bundle includes additive storage + bwrap without breaking existing JSONDoctorBundleOutput.
+	var bundleOut bytes.Buffer
+	cmdBundle := newDoctorCmd()
+	cmdBundle.SilenceUsage = true
+	cmdBundle.SetOut(&bundleOut)
+	cmdBundle.SetErr(io.Discard)
+	cmdBundle.SetArgs([]string{"--bundle"})
+	if err := cmdBundle.Execute(); err != nil {
+		t.Fatalf("doctor --bundle failed: %v\nraw: %s", err, bundleOut.String())
+	}
+	var bundleRes JSONDoctorBundleNextGenOutput
+	if err := json.Unmarshal(bundleOut.Bytes(), &bundleRes); err != nil {
+		t.Fatalf("unmarshal bundle: %v\nraw: %s", err, bundleOut.String())
+	}
+	if bundleRes.Storage == nil || bundleRes.Storage.ChunkBlobIndex.Status != "ok" || bundleRes.Bwrap == nil {
+		t.Fatalf("bundle missing next-gen storage/bwrap: storage=%+v bwrap=%+v", bundleRes.Storage, bundleRes.Bwrap)
+	}
+
+	// 4. --global --json remains OK=true with bwrap_unavailable warning when bwrap is absent.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	var globalOut bytes.Buffer
+	cmdGlobal := newDoctorCmd()
+	cmdGlobal.SilenceUsage = true
+	cmdGlobal.SetOut(&globalOut)
+	cmdGlobal.SetErr(io.Discard)
+	cmdGlobal.SetArgs([]string{"--global", "--json"})
+	if err := cmdGlobal.Execute(); err != nil {
+		t.Fatalf("doctor --global --json failed without bwrap: %v\nraw: %s", err, globalOut.String())
+	}
+	var globalRes JSONDoctorGlobalNextGenOutput
+	if err := json.Unmarshal(globalOut.Bytes(), &globalRes); err != nil {
+		t.Fatalf("unmarshal global next-gen JSON: %v\nraw: %s", err, globalOut.String())
+	}
+	if !globalRes.OK || globalRes.Bwrap.Found {
+		t.Fatalf("unexpected global result without bwrap: ok=%v bwrap=%+v", globalRes.OK, globalRes.Bwrap)
+	}
+	if !globalDoctorOutputHasCode(globalRes.JSONDoctorGlobalOutput, "bwrap_unavailable") {
+		t.Fatalf("expected bwrap_unavailable warning in global diagnostics: %+v", globalRes.Diagnostics)
+	}
+
+	// 5. Corrupt pack sidecar is surfaced in Storage.VectorIndex.CorruptSidecars and Diagnostics.
+	corruptSidecar := filepath.Join(r.VectorPackDir(), "pack-corrupt.gtqv")
+	if err := os.WriteFile(corruptSidecar, []byte("GTQVcorrupt"), 0o644); err != nil {
+		t.Fatalf("write corrupt sidecar: %v", err)
+	}
+	var corruptOut bytes.Buffer
+	cmdCorrupt := newDoctorCmd()
+	cmdCorrupt.SilenceUsage = true
+	cmdCorrupt.SetOut(&corruptOut)
+	cmdCorrupt.SetErr(io.Discard)
+	cmdCorrupt.SetArgs([]string{"--json"})
+	if err := cmdCorrupt.Execute(); err == nil {
+		t.Fatal("expected doctor --json to fail on corrupt .gtqv sidecar")
+	}
+	var corruptRes JSONDoctorNextGenOutput
+	if err := json.Unmarshal(corruptOut.Bytes(), &corruptRes); err != nil {
+		t.Fatalf("unmarshal corrupt doctor JSON: %v\nraw: %s", err, corruptOut.String())
+	}
+	if corruptRes.OK {
+		t.Fatal("expected OK=false on corrupt sidecar")
+	}
+	if corruptRes.Storage == nil || corruptRes.Storage.VectorIndex.CorruptSidecars != 1 {
+		t.Fatalf("expected CorruptSidecars=1, got %+v", corruptRes.Storage)
+	}
+	if !doctorOutputHasCode(corruptRes.JSONDoctorOutput, "pack_vector_sidecar_corrupt") {
+		t.Fatalf("expected pack_vector_sidecar_corrupt diagnostic, got %+v", corruptRes.Diagnostics)
+	}
+}

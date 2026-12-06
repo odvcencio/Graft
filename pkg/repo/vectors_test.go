@@ -163,3 +163,90 @@ func OpenPostgresPool(dsn string, maxOpen int) error {
 		t.Fatalf("VerifyIntegrity failed: %+v", rep.Diagnostics)
 	}
 }
+
+func TestOpenVectorIndexSearchesPackSidecarsWithoutDuplicatingPrimary(t *testing.T) {
+	dir := t.TempDir()
+	r, err := Init(dir)
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	authSrc := `package app
+
+func VerifyOAuthSignature(token string, key []byte) error {
+	return validateJWTOAuthClaims(token, key)
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "oauth.go"), []byte(authSrc), 0o644); err != nil {
+		t.Fatalf("write oauth.go: %v", err)
+	}
+	if err := r.Add([]string{"oauth.go"}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if _, err := r.Commit("add oauth", "Tester <test@example.com>"); err != nil {
+		t.Fatalf("Commit 1: %v", err)
+	}
+
+	// GC emits a .gtqv sidecar next to the packfile.
+	summary, err := r.GC()
+	if err != nil {
+		t.Fatalf("GC: %v", err)
+	}
+	if summary.PackFile == "" {
+		t.Fatal("expected GC to produce a packfile")
+	}
+
+	// Remove primary vectors.gtqv so the packed oauth chunk lives ONLY in the pack sidecar.
+	if err := os.Remove(r.VectorsIndexPath()); err != nil {
+		t.Fatalf("Remove vectors.gtqv: %v", err)
+	}
+
+	// OpenVectorIndex must transparently load the pack sidecar as read-only records.
+	idx, err := r.OpenVectorIndex()
+	if err != nil {
+		t.Fatalf("OpenVectorIndex: %v", err)
+	}
+	if idx.PrimaryLen() != 0 || idx.SidecarLen() == 0 {
+		t.Fatalf("PrimaryLen=%d SidecarLen=%d, want 0 and >0", idx.PrimaryLen(), idx.SidecarLen())
+	}
+
+	// Commit a second file: vectors.gtqv should be created with ONLY the new file's
+	// chunk(s) and must NOT duplicate the already-packed sidecar chunk(s).
+	billingSrc := `package app
+
+func CalculateStripeInvoiceTax(subtotal int) int {
+	return subtotal * 8 / 100
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "billing.go"), []byte(billingSrc), 0o644); err != nil {
+		t.Fatalf("write billing.go: %v", err)
+	}
+	if err := r.Add([]string{"billing.go"}); err != nil {
+		t.Fatalf("Add billing: %v", err)
+	}
+	if _, err := r.Commit("add billing", "Tester <test@example.com>"); err != nil {
+		t.Fatalf("Commit 2: %v", err)
+	}
+
+	idx2, err := r.OpenVectorIndex()
+	if err != nil {
+		t.Fatalf("OpenVectorIndex after commit 2: %v", err)
+	}
+	if idx2.PrimaryLen() != 1 {
+		t.Fatalf("PrimaryLen = %d, want 1 (sidecar chunks must not be copied into vectors.gtqv)", idx2.PrimaryLen())
+	}
+	if idx2.SidecarLen() != 1 {
+		t.Fatalf("SidecarLen = %d, want 1", idx2.SidecarLen())
+	}
+
+	// SemanticSearch must seamlessly retrieve the sidecar-only oauth chunk!
+	hits, err := r.SemanticSearch(context.Background(), "verify oauth jwt signature claims", SemanticSearchOptions{
+		TopK: 3,
+	})
+	if err != nil {
+		t.Fatalf("SemanticSearch: %v", err)
+	}
+	if len(hits) == 0 || hits[0].Path != "oauth.go" {
+		t.Fatalf("expected sidecar-only oauth.go chunk at top hit, got %+v", hits)
+	}
+}
