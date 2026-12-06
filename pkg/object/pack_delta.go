@@ -110,7 +110,7 @@ func buildDelta(base, target []byte) []byte {
 	// Build a compact open-addressed / direct-mapped anchor table over stride-4
 	// 8-byte blocks of base (capped at 64K buckets -> 256 KB stack/heap friendly).
 	const stride = 4
-	numBlocks := (len(base) - deltaHashBlockLen) / stride + 1
+	numBlocks := (len(base)-deltaHashBlockLen)/stride + 1
 	tableBits := 10
 	for (1<<tableBits) < numBlocks && tableBits < 16 {
 		tableBits++

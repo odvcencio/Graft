@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: Test
@@ -40,9 +44,7 @@ jobs:
   race:
     name: Race detector
     # Race detection roughly triples test time, so run it weekly and on demand
-    # rather than on every push/PR to conserve CI minutes. The sparse/archive
-    # data races that originally forced this off were resolved by the
-    # gotreesitter/canopy upgrades (verified race-clean locally).
+    # rather than on every push/PR to conserve CI minutes.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
@@ -82,7 +84,7 @@ jobs:
         run: go test -run=^$ -fuzz=FuzzExtractReconstructTier1 -fuzztime=20s ./pkg/entity
 
   lint:
-    name: Lint
+    name: Lint & hygiene
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -110,8 +112,8 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
-  build:
-    name: Build
+  security:
+    name: Vulnerability scan
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -122,5 +124,38 @@ jobs:
           go-version: '1.25'
           cache: true
 
-      - name: Build
-        run: go build ./cmd/graft
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  build:
+    name: Cross-build (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: true
+
+      - name: Build static binary
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+        run: go build -trimpath ./cmd/graft

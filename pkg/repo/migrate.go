@@ -19,16 +19,16 @@ type MigrateOptions struct {
 
 // MigrationReport summarizes the work performed (or planned under DryRun) by Migrate.
 type MigrationReport struct {
-	Path                string `json:"path"`
-	DryRun              bool   `json:"dryRun"`
-	Migrated            bool   `json:"migrated"`
-	FromVersion         int    `json:"fromVersion"`
-	ToVersion           int    `json:"toVersion"`
-	ScannedCommits      int    `json:"scannedCommits"`
-	ChunkBackedBlobs    int    `json:"chunkBackedBlobs"`
-	DeduplicatedBlobs   int    `json:"deduplicatedBlobs"`
-	ReclaimedBytes      int64  `json:"reclaimedBytes"`
-	UpgradedIndexFiles  int    `json:"upgradedIndexFiles"`
+	Path               string `json:"path"`
+	DryRun             bool   `json:"dryRun"`
+	Migrated           bool   `json:"migrated"`
+	FromVersion        int    `json:"fromVersion"`
+	ToVersion          int    `json:"toVersion"`
+	ScannedCommits     int    `json:"scannedCommits"`
+	ChunkBackedBlobs   int    `json:"chunkBackedBlobs"`
+	DeduplicatedBlobs  int    `json:"deduplicatedBlobs"`
+	ReclaimedBytes     int64  `json:"reclaimedBytes"`
+	UpgradedIndexFiles int    `json:"upgradedIndexFiles"`
 }
 
 // Migrate upgrades a v0 or v1 Graft repository to RepositoryFormatVersion 2:
