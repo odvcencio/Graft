@@ -26,7 +26,7 @@ func TestMCPSemanticToolDefs(t *testing.T) {
 		t.Fatal("missing graft_ci_semantic_search tool def")
 	}
 	searchProps, _ := searchTool.InputSchema["properties"].(map[string]any)
-	for _, param := range []string{"query", "top_k", "min_score", "fastscan", "history", "max_commits", "path_prefix", "kind"} {
+	for _, param := range []string{"query", "top_k", "min_score", "fastscan", "hybrid", "history", "max_commits", "path_prefix", "kind"} {
 		if _, exists := searchProps[param]; !exists {
 			t.Errorf("graft_ci_semantic_search missing schema property %q", param)
 		}
@@ -185,6 +185,31 @@ func ComputeInvoiceSubtotal(items []int64) int64 {
 		t.Fatalf("semantic_search(nil repo): handled=%v err=%v", handled, err)
 	}
 	mustMCPVersionedMap(t, autoRaw)
+}
+
+func TestMCPSemanticHybridHistory(t *testing.T) {
+	t.Setenv("GRAFT_EMBEDDING_URL", "")
+	r, _, commits := initVectorsTestRepo(t)
+	if err := os.Remove(r.VectorsIndexPath()); err != nil {
+		t.Fatal(err)
+	}
+	raw, handled, err := mcpDispatchSemanticTool(context.Background(), r, "graft_ci_semantic_search", map[string]any{
+		"query": "OpenPostgresPool", "hybrid": true, "history": true,
+		"path_prefix": "db.go", "kind": "func", "top_k": 2,
+	})
+	if !handled || err != nil {
+		t.Fatalf("hybrid history search: handled=%t, err=%v", handled, err)
+	}
+	results := mustMCPVersionedMap(t, raw)["results"].([]repo.SemanticSearchResult)
+	for _, hit := range results {
+		if hit.Path != "db.go" || hit.Score <= 0 || hit.Score > float32(3.0/61) {
+			t.Fatalf("unexpected hybrid history hit: %+v", hit)
+		}
+		if hit.CommitHash == commits[0] {
+			return
+		}
+	}
+	t.Fatalf("hybrid history results = %+v; want a hit from %s", results, commits[0])
 }
 
 func TestMCPSemanticDriftTool(t *testing.T) {

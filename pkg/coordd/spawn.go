@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/odvcencio/graft/pkg/coord"
@@ -895,8 +894,8 @@ func buildOverlayDraftTree(r *repo.Repo, baseTree object.Hash, sandbox *Prepared
 // relPath while defending against live symlink TOCTOU attacks: it rejects any
 // mismatched UpperPath, Lstat-walks every intermediate ancestor under upperRoot
 // to ensure no directory component is a symlink, opens the target strictly
-// inside an os.Root handle using O_NOFOLLOW, verifies f.Stat().Mode().IsRegular()
-// on the open file descriptor, and reads directly from that descriptor.
+// inside an os.Root handle with O_NOFOLLOW where available, verifies that the
+// open file descriptor refers to a regular file, and reads from that descriptor.
 func readUpperRegularFileNoFollow(upperRoot, relPath, rawUpperPath string) ([]byte, os.FileMode, error) {
 	relOS := filepath.FromSlash(relPath)
 	expectedPath := filepath.Clean(filepath.Join(upperRoot, relOS))
@@ -934,7 +933,7 @@ func readUpperRegularFileNoFollow(upperRoot, relPath, rawUpperPath string) ([]by
 	}
 
 	// Pin traversal strictly within upperRoot via os.OpenRoot, re-verify leaf
-	// is not a symlink, and open with O_NOFOLLOW to close the TOCTOU window.
+	// is not a symlink, and use O_NOFOLLOW where supported.
 	rootHandle, err := os.OpenRoot(upperRoot)
 	if err != nil {
 		return nil, 0, fmt.Errorf("open sandbox upper root: %w", err)
@@ -952,7 +951,7 @@ func readUpperRegularFileNoFollow(upperRoot, relPath, rawUpperPath string) ([]by
 		return nil, 0, fmt.Errorf("non-regular file not permitted in overlay draft path %s", relPath)
 	}
 
-	f, err := os.OpenFile(expectedPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := rootHandle.OpenFile(relOS, os.O_RDONLY|openNoFollowFlag(), 0)
 	if err != nil {
 		return nil, 0, fmt.Errorf("open upper file %s (nofollow): %w", relPath, err)
 	}

@@ -226,7 +226,7 @@ func TestVectorsIndexBackfillAndHistory(t *testing.T) {
 	}
 
 	// Backfill HEAD only.
-	rawHead, err := runVectorsCLI("index", "--json")
+	rawHead, err := runVectorsCLI("index", "--batch-size", "1", "--concurrency", "2", "--json")
 	if err != nil {
 		t.Fatalf("vectors index --json: %v\nraw: %s", err, rawHead)
 	}
@@ -246,6 +246,9 @@ func TestVectorsIndexBackfillAndHistory(t *testing.T) {
 	if headOut.IndexedChunks != 2 || headOut.TotalChunks != 2 {
 		t.Fatalf("expected 2 HEAD chunks indexed, got %+v", headOut)
 	}
+	if headOut.CacheHits != 0 || headOut.CacheMisses != 2 {
+		t.Fatalf("expected two cold cache misses, got %+v", headOut)
+	}
 
 	// Re-running HEAD backfill should be idempotent (0 newly indexed chunks).
 	rawRepeat, err := runVectorsCLI("index", "--json")
@@ -256,7 +259,7 @@ func TestVectorsIndexBackfillAndHistory(t *testing.T) {
 	if err := json.Unmarshal([]byte(rawRepeat), &repeatOut); err != nil {
 		t.Fatalf("unmarshal repeat output: %v", err)
 	}
-	if repeatOut.IndexedChunks != 0 || repeatOut.TotalChunks != 2 {
+	if repeatOut.IndexedChunks != 0 || repeatOut.TotalChunks != 2 || repeatOut.CacheMisses != 0 {
 		t.Fatalf("expected idempotent repeat (0 new, 2 total), got %+v", repeatOut)
 	}
 
@@ -277,6 +280,9 @@ func TestVectorsIndexBackfillAndHistory(t *testing.T) {
 	}
 	if histOut.IndexedChunks < 4 || histOut.TotalChunks < 4 {
 		t.Fatalf("expected >= 4 historical chunks indexed, got %+v", histOut)
+	}
+	if histOut.CacheHits != 2 || histOut.CacheHits+histOut.CacheMisses != histOut.IndexedChunks {
+		t.Fatalf("expected two persistent hits when rebuilding GTQV, got %+v", histOut)
 	}
 
 	// Confirm Delta-TQ residuals were populated by oldest-to-newest history backfill.

@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/odvcencio/graft/pkg/entity"
 	"github.com/odvcencio/graft/pkg/object"
 	"github.com/odvcencio/graft/pkg/repo"
 	"github.com/odvcencio/graft/pkg/tqindex"
@@ -51,6 +54,8 @@ type JSONVectorsIndexOutput struct {
 	Tier           uint8  `json:"tier"`
 	Neural         bool   `json:"neural"`
 	FallbackUsed   bool   `json:"fallbackUsed,omitempty"`
+	CacheHits      int    `json:"cacheHits"`
+	CacheMisses    int    `json:"cacheMisses"`
 }
 
 // JSONVectorVerifyFile holds the GTQV verification result for one file on disk.
@@ -130,11 +135,13 @@ func newVectorsStatsCmd() *cobra.Command {
 
 func newVectorsIndexCmd() *cobra.Command {
 	var (
-		history    bool
-		maxCommits int
-		neural     bool
-		fallback   bool
-		jsonFlag   bool
+		history     bool
+		maxCommits  int
+		neural      bool
+		fallback    bool
+		jsonFlag    bool
+		batchSize   int
+		concurrency int
 	)
 
 	cmd := &cobra.Command{
@@ -144,6 +151,9 @@ func newVectorsIndexCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if maxCommits < 0 {
 				return usageError(cmd, fmt.Errorf("--max-commits must be non-negative, got %d", maxCommits))
+			}
+			if batchSize <= 0 || concurrency <= 0 {
+				return usageError(cmd, fmt.Errorf("--batch-size and --concurrency must be positive"))
 			}
 
 			r, err := openRepoForCommand(cmd, ".")
@@ -160,42 +170,27 @@ func newVectorsIndexCmd() *cobra.Command {
 				return err
 			}
 
-			var (
-				indexed        int
-				commitsScanned int
-			)
-			if history {
-				indexed, commitsScanned, err = r.IndexHistoryVectors(cmd.Context(), headHash, maxCommits, emb)
-				if err != nil {
-					return fmt.Errorf("vectors index --history: %w", err)
-				}
-			} else {
-				headCommit, err := r.Store.ReadCommit(headHash)
-				if err != nil {
-					return fmt.Errorf("vectors index: read HEAD commit: %w", err)
-				}
-				var parentTree object.Hash
-				if len(headCommit.Parents) > 0 {
-					if pc, pErr := r.Store.ReadCommit(headCommit.Parents[0]); pErr == nil {
-						parentTree = pc.TreeHash
-					}
-				}
-				if parentTree != "" {
-					// First pass with parentTree links Delta-TQ lineage for modified declarations.
-					nChanged, err := r.IndexTreeVectors(cmd.Context(), headCommit.TreeHash, parentTree, emb)
-					if err != nil {
-						return fmt.Errorf("vectors index: %w", err)
-					}
-					indexed += nChanged
-				}
-				// Full HEAD pass backfills any unchanged files missing from vectors.gtqv
-				// (or needing Tier-1 upgrade), skipping chunks already at >= emb.Tier().
-				nBackfill, err := r.IndexTreeVectors(cmd.Context(), headCommit.TreeHash, "", emb)
-				if err != nil {
-					return fmt.Errorf("vectors index: %w", err)
-				}
-				indexed += nBackfill
-				commitsScanned = 1
+			idx, err := r.OpenVectorIndex()
+			if err != nil {
+				return err
+			}
+			cachePath := filepath.Join(filepath.Dir(r.VectorsIndexPath()), "embed_cache.json")
+			cache, err := tqindex.OpenEmbeddingCache(cachePath)
+			if err != nil {
+				return err
+			}
+			emb = cache.WrapEmbedder(emb)
+			commits, err := vectorCommits(r, headHash, history, maxCommits)
+			if err != nil {
+				return fmt.Errorf("vectors index: %w", err)
+			}
+			indexed, indexErr := indexVectorCommits(cmd.Context(), r, idx, commits, emb, batchSize, concurrency)
+			// Keep successful embeddings available for retries even if a batch failed.
+			if err := errors.Join(indexErr, cache.Save()); err != nil {
+				return fmt.Errorf("vectors index: %w", err)
+			}
+			if err := idx.Save(); err != nil {
+				return fmt.Errorf("vectors index: %w", err)
 			}
 
 			// Detect runtime circuit-breaker degradation on FallbackEmbedder.
@@ -203,11 +198,8 @@ func newVectorsIndexCmd() *cobra.Command {
 				fallbackUsed = true
 			}
 
-			totalChunks := 0
-			if idx, openErr := r.OpenVectorIndex(); openErr == nil {
-				totalChunks = idx.Len()
-			}
-
+			cacheHits, cacheMisses := cache.Stats()
+			commitsScanned := len(commits)
 			result := JSONVectorsIndexOutput{
 				OK:             true,
 				Path:           r.VectorsIndexPath(),
@@ -215,11 +207,13 @@ func newVectorsIndexCmd() *cobra.Command {
 				History:        history,
 				CommitsScanned: commitsScanned,
 				IndexedChunks:  indexed,
-				TotalChunks:    totalChunks,
+				TotalChunks:    idx.Len(),
 				Embedder:       emb.Name(),
 				Tier:           emb.Tier(),
 				Neural:         neural,
 				FallbackUsed:   fallbackUsed,
+				CacheHits:      cacheHits,
+				CacheMisses:    cacheMisses,
 			}
 
 			if jsonFlag {
@@ -234,6 +228,7 @@ func newVectorsIndexCmd() *cobra.Command {
 			fmt.Fprintf(out, "indexed %d new chunk vector(s) across %s (%d total in %s)\n",
 				result.IndexedChunks, mode, result.TotalChunks, result.Path)
 			fmt.Fprintf(out, "  embedder: %s (tier-%d)\n", result.Embedder, result.Tier)
+			fmt.Fprintf(out, "  embedding cache: %d hit(s), %d miss(es)\n", cacheHits, cacheMisses)
 			if result.FallbackUsed {
 				fmt.Fprintf(out, "  note: neural embedder unavailable; fell back to Tier-0 structural embeddings\n")
 			}
@@ -245,8 +240,175 @@ func newVectorsIndexCmd() *cobra.Command {
 	cmd.Flags().IntVar(&maxCommits, "max-commits", 200, "maximum number of commits to walk with --history")
 	cmd.Flags().BoolVar(&neural, "neural", false, "use Tier-1 neural HTTP embedder configured by GRAFT_EMBEDDING_URL")
 	cmd.Flags().BoolVar(&fallback, "fallback", false, "when used with --neural, fall back to Tier-0 structural embeddings if GRAFT_EMBEDDING_URL is unset or fails")
+	cmd.Flags().IntVar(&batchSize, "batch-size", 64, "maximum number of chunks to process per batch")
+	cmd.Flags().IntVar(&concurrency, "concurrency", 4, "maximum number of concurrent embedding workers")
 	cmd.Flags().BoolVar(&jsonFlag, "json", false, "output in JSON format")
 	return cmd
+}
+
+type vectorCommit struct {
+	hash object.Hash
+	*object.CommitObj
+}
+
+func vectorCommits(r *repo.Repo, head object.Hash, history bool, limit int) ([]vectorCommit, error) {
+	if !history {
+		limit = 1
+	} else if limit <= 0 {
+		limit = 200
+	}
+	var commits []vectorCommit
+	for head != "" && len(commits) < limit {
+		commit, err := r.Store.ReadCommit(head)
+		if err != nil {
+			if len(commits) == 0 {
+				return nil, fmt.Errorf("read HEAD commit: %w", err)
+			}
+			break
+		}
+		commits = append(commits, vectorCommit{hash: head, CommitObj: commit})
+		if len(commit.Parents) == 0 {
+			break
+		}
+		head = commit.Parents[0]
+	}
+	slices.Reverse(commits)
+	return commits, nil
+}
+
+func (c vectorCommit) parentTree(r *repo.Repo) object.Hash {
+	if len(c.Parents) > 0 {
+		if parent, err := r.Store.ReadCommit(c.Parents[0]); err == nil {
+			return parent.TreeHash
+		}
+	}
+	return ""
+}
+
+func indexVectorCommits(ctx context.Context, r *repo.Repo, idx *tqindex.Index, commits []vectorCommit, emb tqindex.Embedder, batchSize, concurrency int) (int, error) {
+	var indexed int
+	var batch []tqindex.ChunkInput
+	flush := func() error {
+		n, err := idx.UpsertChunkBatch(ctx, batch, emb, concurrency)
+		indexed += n
+		batch = batch[:0]
+		return err
+	}
+	for i, commit := range commits {
+		err := walkVectorTree(ctx, r, commit.TreeHash, commit.parentTree(r), i > 0, func(in tqindex.ChunkInput) error {
+			if !idx.HasAtTier(in.ChunkHash, emb.Tier()) {
+				batch = append(batch, in)
+				if len(batch) == batchSize {
+					return flush()
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return indexed, err
+		}
+		if err := flush(); err != nil {
+			return indexed, err
+		}
+	}
+	return indexed, nil
+}
+
+// walkVectorTree visits every declaration on the first commit, then only
+// changed files on later commits. The parent tree supplies Delta-TQ lineage.
+func walkVectorTree(ctx context.Context, r *repo.Repo, tree, parentTree object.Hash, skipUnchanged bool, visit func(tqindex.ChunkInput) error) error {
+	entries, err := r.FlattenTree(tree)
+	if err != nil {
+		return err
+	}
+	parents := make(map[string]repo.TreeFileEntry)
+	if parentTree != "" {
+		if parentEntries, err := r.FlattenTree(parentTree); err == nil {
+			for _, entry := range parentEntries {
+				parents[entry.Path] = entry
+			}
+		}
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.BlobHash == "" || entry.Mode == object.TreeModeModule {
+			continue
+		}
+		parent := parents[entry.Path]
+		unchanged := parent.BlobHash == entry.BlobHash && parent.EntityListHash == entry.EntityListHash
+		if skipUnchanged && unchanged {
+			continue
+		}
+		chunks := vectorChunksForEntry(r, entry)
+		parentByKey := make(map[string]object.Hash)
+		if len(chunks) > 0 && parent.BlobHash != "" && !unchanged {
+			for _, in := range vectorChunksForEntry(r, parent) {
+				parentByKey[in.IdentityKey] = in.ChunkHash
+			}
+		}
+		for _, in := range chunks {
+			if hash := parentByKey[in.IdentityKey]; hash != in.ChunkHash {
+				in.ParentChunkHash = hash
+			}
+			if err := visit(in); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Use the same chunk identities as the repository vector index, including
+// full bodies for declarations split into subchunks in the stored entity list.
+func vectorChunksForEntry(r *repo.Repo, entry repo.TreeFileEntry) []tqindex.ChunkInput {
+	el, _, err := r.ReadOrExtractEntityList(entry)
+	if err != nil || el == nil {
+		return nil
+	}
+	collapsed := entity.CollapseSubChunks(el, nil)
+	var refs []object.Hash
+	if entry.EntityListHash != "" && len(collapsed.Entities) == len(el.Entities) {
+		if list, err := r.Store.ReadEntityList(entry.EntityListHash); err == nil && len(list.EntityRefs) == len(collapsed.Entities) {
+			refs = list.EntityRefs
+		}
+	}
+	var chunks []tqindex.ChunkInput
+	for i := range collapsed.Entities {
+		ent := &collapsed.Entities[i]
+		if ent.Kind != entity.KindDeclaration || ent.IsSubChunk() || ent.Name == "" {
+			continue
+		}
+		var hash object.Hash
+		if refs != nil {
+			hash = refs[i]
+		} else {
+			obj := &object.EntityObj{
+				Kind:          ent.Kind.String(),
+				DeclKind:      ent.DeclKind,
+				Name:          ent.Name,
+				Receiver:      ent.Receiver,
+				Body:          ent.Body,
+				BodyHash:      object.Hash(ent.BodyHash),
+				SignatureHash: ent.SignatureHash,
+				SkeletonHash:  ent.SkeletonHash,
+				IdentityKey:   ent.IdentityKey(),
+				Ordinal:       ent.Ordinal,
+				Signature:     ent.Signature,
+				StartLine:     ent.StartLine,
+				EndLine:       ent.EndLine,
+				ParentKey:     ent.ParentKey,
+				SubChunkKind:  ent.SubChunkKind,
+				SubChunkLabel: ent.SubChunkLabel,
+			}
+			hash = object.HashObject(object.TypeEntity, object.MarshalEntity(obj))
+		}
+		if hash != "" {
+			chunks = append(chunks, tqindex.ChunkInputFromEntity(entry.Path, hash, ent))
+		}
+	}
+	return chunks
 }
 
 func newVectorsVerifyCmd() *cobra.Command {

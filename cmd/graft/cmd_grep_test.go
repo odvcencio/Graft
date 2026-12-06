@@ -164,6 +164,21 @@ func TestGrepJSONOutputsAreVersioned(t *testing.T) {
 	})
 }
 
+func TestGrepHybridSemantic(t *testing.T) {
+	t.Setenv("GRAFT_EMBEDDING_URL", "")
+	_, dir, _ := initVectorsTestRepo(t)
+	raw := executeGrepCommand(t, dir, "--semantic", "--hybrid", "--fastscan", "--json", "--top", "1", "VerifyJWTToken")
+	var result JSONSemanticSearchOutput
+	if err := json.Unmarshal(raw, &result); err != nil {
+		t.Fatalf("decode grep output: %v", err)
+	}
+	if len(result.Results) != 1 || result.Results[0].Path != "auth.go" ||
+		!strings.Contains(result.Results[0].IdentityKey, ":VerifyJWTToken:") ||
+		result.Results[0].Score <= 0 || result.Results[0].Score > float32(3.0/61) {
+		t.Fatalf("hybrid grep results = %+v; want exact identifier with fused score", result.Results)
+	}
+}
+
 func executeGrepCommand(t *testing.T, dir string, args ...string) []byte {
 	t.Helper()
 

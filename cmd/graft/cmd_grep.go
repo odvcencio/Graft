@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/odvcencio/graft/pkg/object"
 	"github.com/odvcencio/graft/pkg/repo"
+	"github.com/odvcencio/graft/pkg/tqindex"
 	"github.com/spf13/cobra"
 )
 
@@ -23,6 +26,7 @@ func newGrepCmd() *cobra.Command {
 	var sexp bool
 	var history bool
 	var semantic bool
+	var hybrid bool
 	var fastScan bool
 	var topK int
 	var minScore float32
@@ -60,6 +64,9 @@ The -i and -F flags only apply to line mode (--line) and are silently
 ignored in structural mode.`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if hybrid && !semantic {
+				return fmt.Errorf("--hybrid requires --semantic")
+			}
 			if semantic {
 				if lineMode {
 					return fmt.Errorf("--semantic cannot be used with --line")
@@ -120,7 +127,7 @@ ignored in structural mode.`,
 			// 3. --line     -> line-level grep (unchanged)
 			// 4. default    -> structural grep (new default)
 			if semantic {
-				return runSemanticGrep(cmd, r, args, topK, minScore, fastScan, history, maxCommits, kindFilter, jsonOutput)
+				return runSemanticGrep(cmd, r, args, topK, minScore, fastScan, hybrid, history, maxCommits, kindFilter, jsonOutput)
 			}
 
 			if history {
@@ -150,6 +157,7 @@ ignored in structural mode.`,
 	cmd.Flags().BoolVar(&sexp, "sexp", false, "treat pattern as a raw tree-sitter S-expression")
 	cmd.Flags().BoolVar(&history, "history", false, "search across commit history instead of the working tree")
 	cmd.Flags().BoolVar(&semantic, "semantic", false, "semantic search over TurboQuant GTQV chunk vectors")
+	cmd.Flags().BoolVar(&hybrid, "hybrid", false, "combine semantic and lexical rankings with --semantic")
 	cmd.Flags().BoolVar(&fastScan, "fastscan", false, "use AVX2/NEON FastScan SIMD scoring for --semantic queries")
 	cmd.Flags().IntVar(&topK, "top", 10, "maximum semantic matches to return with --semantic")
 	cmd.Flags().Float32Var(&minScore, "min-score", 0, "minimum similarity score threshold for --semantic")
@@ -160,7 +168,7 @@ ignored in structural mode.`,
 	return cmd
 }
 
-func runSemanticGrep(cmd *cobra.Command, r *repo.Repo, args []string, topK int, minScore float32, fastScan, history bool, maxCommits int, kindFilter string, jsonOutput bool) error {
+func runSemanticGrep(cmd *cobra.Command, r *repo.Repo, args []string, topK int, minScore float32, fastScan, hybrid, history bool, maxCommits int, kindFilter string, jsonOutput bool) error {
 	opts := repo.SemanticSearchOptions{
 		TopK:        topK,
 		MinScore:    minScore,
@@ -177,7 +185,7 @@ func runSemanticGrep(cmd *cobra.Command, r *repo.Repo, args []string, topK int, 
 		opts.PathPrefix = strings.TrimPrefix(prefix, "./")
 	}
 
-	results, err := r.SemanticSearch(cmd.Context(), args[0], opts)
+	results, err := searchSemanticChunks(cmd.Context(), r, args[0], opts, hybrid)
 	if err != nil {
 		return err
 	}
@@ -201,6 +209,87 @@ func runSemanticGrep(cmd *cobra.Command, r *repo.Repo, args []string, topK int, 
 		}
 	}
 	return nil
+}
+
+func searchSemanticChunks(ctx context.Context, r *repo.Repo, query string, opts repo.SemanticSearchOptions, hybrid bool) ([]repo.SemanticSearchResult, error) {
+	if !hybrid {
+		return r.SemanticSearch(ctx, query, opts)
+	}
+	if strings.TrimSpace(query) == "" {
+		return nil, fmt.Errorf("semantic search: empty query")
+	}
+	head, err := r.ResolveRef("HEAD")
+	if err != nil {
+		return nil, fmt.Errorf("semantic search: resolve HEAD: %w", err)
+	}
+	commits, err := vectorCommits(r, head, opts.History, opts.MaxCommits)
+	if err != nil {
+		return nil, fmt.Errorf("semantic search: %w", err)
+	}
+	idx, err := r.OpenVectorIndex()
+	if err != nil {
+		return nil, err
+	}
+	emb := opts.Embedder
+	if emb == nil {
+		emb = tqindex.DefaultEmbedder()
+	}
+	allowed := make(map[object.Hash]struct{})
+	firstSeen := make(map[object.Hash]vectorCommit)
+	for i, commit := range commits {
+		err := walkVectorTree(ctx, r, commit.TreeHash, commit.parentTree(r), i > 0, func(in tqindex.ChunkInput) error {
+			if _, seen := allowed[in.ChunkHash]; seen {
+				return nil
+			}
+			allowed[in.ChunkHash] = struct{}{}
+			if opts.History {
+				firstSeen[in.ChunkHash] = commit
+			}
+			if idx.HasAtTier(in.ChunkHash, emb.Tier()) {
+				return nil
+			}
+			_, _, err := idx.UpsertChunk(ctx, in, emb)
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	_ = idx.Save()
+
+	hits, err := idx.HybridSearch(ctx, query, emb, tqindex.HybridSearchOptions{
+		SearchOptions: tqindex.SearchOptions{
+			TopK:        opts.TopK,
+			MinScore:    opts.MinScore,
+			UseFastScan: opts.UseFastScan,
+			PathPrefix:  opts.PathPrefix,
+			DeclKind:    opts.DeclKind,
+			Allowed:     allowed,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	results := make([]repo.SemanticSearchResult, 0, len(hits))
+	for _, hit := range hits {
+		result := repo.SemanticSearchResult{
+			ChunkHash:     hit.ChunkHash,
+			Path:          hit.Path,
+			IdentityKey:   hit.IdentityKey,
+			DeclKind:      hit.DeclKind,
+			Signature:     hit.Signature,
+			Score:         hit.Score,
+			Tier:          hit.Tier,
+			SemanticDrift: hit.SemanticDrift,
+		}
+		if commit, ok := firstSeen[hit.ChunkHash]; ok {
+			result.CommitHash = commit.hash
+			line, _, _ := strings.Cut(strings.TrimSpace(commit.Message), "\n")
+			result.CommitMessage = strings.TrimSpace(line)
+		}
+		results = append(results, result)
+	}
+	return results, nil
 }
 
 func runEntitySearch(cmd *cobra.Command, r *repo.Repo, args []string, caseInsensitive bool, kindFilter string, jsonOutput bool) error {
