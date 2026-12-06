@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -42,6 +43,7 @@ func newMCPCmd() *cobra.Command {
 func newMCPServeCmd() *cobra.Command {
 	var withCodeintel bool
 	var watch bool
+	var relayURL, relayTokenEnv string
 
 	cmd := &cobra.Command{
 		Use:   "serve",
@@ -52,12 +54,18 @@ Exposes graft coordination tools for AI agent integration.`,
 			server := newMCPServer(os.Stdin, os.Stdout, os.Stderr)
 			server.withCodeintel = withCodeintel
 			server.watch = watch
+			server.relayURL = strings.TrimSpace(relayURL)
+			if relayTokenEnv != "" {
+				server.relayToken = os.Getenv(relayTokenEnv)
+			}
 			return server.run()
 		},
 	}
 
 	cmd.Flags().BoolVar(&withCodeintel, "with-codeintel", false, "enable tree-sitter code intelligence tools (entities, symbols, references, exports, callers)")
 	cmd.Flags().BoolVar(&watch, "watch", false, "enable live JSON-RPC push notifications for sharded coord feeds and speculative merge collisions")
+	cmd.Flags().StringVar(&relayURL, "relay-url", "", "enable live notifications from an Orchard repository SSE URL")
+	cmd.Flags().StringVar(&relayTokenEnv, "relay-token-env", "", "environment variable containing the Bearer token for --relay-url")
 	return cmd
 }
 
@@ -171,6 +179,9 @@ type mcpServer struct {
 	outMu         sync.Mutex
 	withCodeintel bool
 	watch         bool
+	relayURL      string
+	relayToken    string
+	relayHTTP     *http.Client
 	activity      *mcpActivityAccumulator
 	liveOnce      sync.Once
 	live          *mcpLiveController
@@ -188,8 +199,8 @@ func newMCPServer(in io.Reader, out io.Writer, logOut io.Writer) *mcpServer {
 
 func (s *mcpServer) run() error {
 	defer s.stopLiveWatcher()
-	if s.watch {
-		if _, err := s.configureLiveSubscription(true, 0, nil); err != nil && s.log != nil {
+	if s.watch || s.relayURL != "" {
+		if _, err := s.configureLiveSubscription(true, 0, nil, ""); err != nil && s.log != nil {
 			s.log.Printf("watch startup warning: %v", err)
 		}
 	}

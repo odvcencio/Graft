@@ -3,9 +3,11 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -63,6 +65,11 @@ type mcpPipeHarness struct {
 
 func startMCPPipeHarness(t *testing.T, repoDir string, watch bool) *mcpPipeHarness {
 	t.Helper()
+	return startConfiguredMCPPipeHarness(t, repoDir, watch, nil)
+}
+
+func startConfiguredMCPPipeHarness(t *testing.T, repoDir string, watch bool, configure func(*mcpServer)) *mcpPipeHarness {
+	t.Helper()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	var logBuf bytes.Buffer
@@ -71,6 +78,9 @@ func startMCPPipeHarness(t *testing.T, repoDir string, watch bool) *mcpPipeHarne
 	srv.watch = watch
 	srv.ensureLiveController().setRepoDir(repoDir)
 	srv.ensureLiveController().defaultPollMs = 20
+	if configure != nil {
+		configure(srv)
+	}
 
 	h := &mcpPipeHarness{
 		t:          t,
@@ -393,7 +403,7 @@ func TestMCPLive_ConcurrentSubscribeAndShutdown(t *testing.T) {
 	ctrl := srv.ensureLiveController()
 	ctrl.setRepoDir(dir)
 	topics := []string{mcpTopicSpeculativeCollision}
-	if _, err := srv.configureLiveSubscription(true, time.Hour, topics); err != nil {
+	if _, err := srv.configureLiveSubscription(true, time.Hour, topics, ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -406,7 +416,7 @@ func TestMCPLive_ConcurrentSubscribeAndShutdown(t *testing.T) {
 	for range 16 {
 		wg.Go(func() {
 			<-start
-			if _, err := srv.configureLiveSubscription(true, time.Hour, topics); err != nil && !strings.Contains(err.Error(), "closed") {
+			if _, err := srv.configureLiveSubscription(true, time.Hour, topics, ""); err != nil && !strings.Contains(err.Error(), "closed") {
 				t.Errorf("subscribe during shutdown: %v", err)
 			}
 		})
@@ -414,12 +424,12 @@ func TestMCPLive_ConcurrentSubscribeAndShutdown(t *testing.T) {
 	close(start)
 	wg.Wait()
 
-	if _, err := srv.configureLiveSubscription(true, time.Hour, topics); err == nil || !strings.Contains(err.Error(), "closed") {
+	if _, err := srv.configureLiveSubscription(true, time.Hour, topics, ""); err == nil || !strings.Contains(err.Error(), "closed") {
 		srv.stopLiveWatcher()
 		t.Fatalf("subscribe after shutdown returned %v, want closed error", err)
 	}
-	ctrl.mu.Lock()
-	defer ctrl.mu.Unlock()
+	ctrl.watcherMu.Lock()
+	defer ctrl.watcherMu.Unlock()
 	if ctrl.watcher != nil {
 		t.Error("watcher still installed after shutdown")
 	}
@@ -433,6 +443,11 @@ func TestMCPLive_ToolRegistrationAndWatchFlagDefault(t *testing.T) {
 	}
 	if watchFlag.DefValue != "false" {
 		t.Fatalf("--watch default = %q, want false", watchFlag.DefValue)
+	}
+	for _, name := range []string{"relay-url", "relay-token-env"} {
+		flag := cmd.Flags().Lookup(name)
+		require.NotNil(t, flag, "missing --%s flag", name)
+		require.Empty(t, flag.DefValue, "--%s default", name)
 	}
 
 	srv := newMCPServer(bytes.NewReader(nil), &bytes.Buffer{}, &bytes.Buffer{})
@@ -451,6 +466,10 @@ func TestMCPLive_ToolRegistrationAndWatchFlagDefault(t *testing.T) {
 	seen := make(map[string]bool)
 	for _, tool := range listRes.Tools {
 		seen[tool.Name] = true
+		if tool.Name == "graft_coord_subscribe" {
+			props := tool.InputSchema["properties"].(map[string]any)
+			require.Equal(t, "string", props["relay_url"].(map[string]any)["type"])
+		}
 	}
 	for _, required := range []string{
 		"graft_coord_subscribe",
@@ -462,6 +481,117 @@ func TestMCPLive_ToolRegistrationAndWatchFlagDefault(t *testing.T) {
 			t.Fatalf("tool %q missing from tools/list", required)
 		}
 	}
+}
+
+type mcpRelayTransport func(*http.Request) (*http.Response, error)
+
+func (fn mcpRelayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+type mcpRelayTestStream struct {
+	data   *strings.Reader
+	ctx    context.Context
+	closed chan struct{}
+}
+
+func (s *mcpRelayTestStream) Read(p []byte) (int, error) {
+	n, err := s.data.Read(p)
+	if err == io.EOF {
+		<-s.ctx.Done()
+		return 0, s.ctx.Err()
+	}
+	return n, err
+}
+
+func (s *mcpRelayTestStream) Close() error {
+	close(s.closed)
+	return nil
+}
+
+func TestMCPLive_OrchardRelayNotificationsAndShutdown(t *testing.T) {
+	const defaultURL = "https://orchard.example/api/v1/repos/team/graft/events"
+	const overrideURL = "https://preview.example/api/v1/repos/team/graft/events"
+	const occurredAt = "2026-12-06T20:15:00Z"
+	type connection struct {
+		url, auth string
+		closed    <-chan struct{}
+	}
+	connections := make(chan connection, 4)
+	transport := mcpRelayTransport(func(req *http.Request) (*http.Response, error) {
+		url := req.URL.String()
+		eventType, repoID, payload := coord.RelayFeedUpdated, 17, `{"agent_id":"worker","ref":"refs/coord/feeds/worker","commit":"tip"}`
+		if url == overrideURL {
+			eventType, repoID, payload = coord.RelayIntegrationUpdated, 23, `{"target":"release/v2","ref":"refs/coord/integration/release/v2","commit":"merge"}`
+		}
+		frame := fmt.Sprintf(": connected\n\nevent: %s\ndata: {\"type\":%q,\"repo_id\":%d,\"occurred_at\":%q,\"payload\":%s}\n\n",
+			eventType, eventType, repoID, occurredAt, payload)
+		body := &mcpRelayTestStream{data: strings.NewReader(frame), ctx: req.Context(), closed: make(chan struct{})}
+		connections <- connection{url: url, auth: req.Header.Get("Authorization"), closed: body.closed}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: body}, nil
+	})
+	h := startConfiguredMCPPipeHarness(t, t.TempDir(), false, func(s *mcpServer) {
+		s.relayURL = defaultURL
+		s.relayToken = "relay-test-token"
+		s.relayHTTP = &http.Client{Transport: transport}
+	})
+	t.Cleanup(func() {
+		_ = h.inW.Close()
+		_ = h.outR.Close()
+	})
+	awaitConnection := func(url, auth string) connection {
+		t.Helper()
+		select {
+		case conn := <-connections:
+			require.Equal(t, url, conn.url)
+			require.Equal(t, auth, conn.auth)
+			return conn
+		case <-time.After(3 * time.Second):
+			t.Fatalf("no connection to %s", url)
+			return connection{}
+		}
+	}
+	assertClosed := func(conn connection) {
+		t.Helper()
+		select {
+		case <-conn.closed:
+		default:
+			t.Fatalf("relay response from %s was still open", conn.url)
+		}
+	}
+	assertEvent := func(eventType string, repoID int64, key, value string) {
+		t.Helper()
+		frame := h.waitForNotification(mcpMethodFeedEvent, 3*time.Second, func(f mcpIncomingFrame) bool {
+			var params mcpRelayEventNotification
+			return json.Unmarshal(f.Params, &params) == nil && params.Event.Type == eventType
+		})
+		var params mcpRelayEventNotification
+		require.NoError(t, json.Unmarshal(frame.Params, &params))
+		require.Equal(t, JSONSchemaVersion, params.SchemaVersion)
+		require.Equal(t, mcpTopicFeedEvent, params.Topic)
+		require.Equal(t, repoID, params.Event.RepoID)
+		require.Equal(t, occurredAt, params.Event.OccurredAt.Format(time.RFC3339))
+		require.JSONEq(t, value, string(params.Event.Payload[key]))
+	}
+
+	startup := awaitConnection(defaultURL, "Bearer relay-test-token")
+	assertEvent(coord.RelayFeedUpdated, 17, "agent_id", `"worker"`)
+
+	sub := h.callTool(1, "graft_coord_subscribe", map[string]any{"enable": true, "relay_url": overrideURL, "topics": []string{mcpTopicFeedEvent}})
+	require.False(t, sub.IsError, "%+v", sub)
+	assertClosed(startup)
+	override := awaitConnection(overrideURL, "")
+	assertEvent(coord.RelayIntegrationUpdated, 23, "target", `"release/v2"`)
+
+	sub = h.callTool(2, "graft_coord_subscribe", map[string]any{"enable": false})
+	require.False(t, sub.IsError, "%+v", sub)
+	assertClosed(override)
+
+	sub = h.callTool(3, "graft_coord_subscribe", map[string]any{"enable": true})
+	require.False(t, sub.IsError, "%+v", sub)
+	restarted := awaitConnection(defaultURL, "Bearer relay-test-token")
+	h.closeAndAssertClean()
+	assertClosed(restarted)
 }
 
 func TestMCPIntegrationQueue(t *testing.T) {
