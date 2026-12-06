@@ -8,6 +8,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/odvcencio/gotreesitter/grammars"
 	"github.com/odvcencio/graft/pkg/entity"
@@ -325,7 +326,7 @@ func (r *Repo) ReadSlice(ctx context.Context, baseTree object.Hash, selectors []
 		slice.Selectors = append(slice.Selectors, sel)
 
 		if rawPath, entitySpec, hasSep := strings.Cut(sel, "::"); hasSep {
-			cleanPath, err := validateRepoPath(strings.TrimSpace(rawPath))
+			cleanPath, err := validateSlicePath(strings.TrimSpace(rawPath))
 			if err != nil {
 				return nil, fmt.Errorf("read slice: invalid path in selector %q: %w", sel, err)
 			}
@@ -348,7 +349,7 @@ func (r *Repo) ReadSlice(ctx context.Context, baseTree object.Hash, selectors []
 		}
 
 		// File-level selector: include all top-level declarations in the file.
-		cleanPath, err := validateRepoPath(sel)
+		cleanPath, err := validateSlicePath(sel)
 		if err != nil {
 			return nil, fmt.Errorf("read slice: invalid path selector %q: %w", sel, err)
 		}
@@ -628,7 +629,7 @@ func (r *Repo) ApplyChunkPatchset(baseTree object.Hash, patches []ChunkPatch) (*
 	patchesByPath := make(map[string][]ChunkPatch)
 	modifiedPaths := make([]string, 0)
 	for i, p := range patches {
-		cleanPath, err := validateRepoPath(strings.TrimSpace(p.Path))
+		cleanPath, err := validateSlicePath(strings.TrimSpace(p.Path))
 		if err != nil {
 			return nil, fmt.Errorf("apply chunk patchset: patch[%d] invalid path %q: %w", i, p.Path, err)
 		}
@@ -661,6 +662,14 @@ func (r *Repo) ApplyChunkPatchset(baseTree object.Hash, patches []ChunkPatch) (*
 		patchesByPath[cleanPath] = append(patchesByPath[cleanPath], p)
 	}
 	sort.Strings(modifiedPaths)
+	if err := validateRepoPathSet(modifiedPaths); err != nil {
+		return nil, fmt.Errorf("apply chunk patchset: %w", err)
+	}
+	for i := 0; i+1 < len(modifiedPaths); i++ {
+		if strings.HasPrefix(modifiedPaths[i+1], modifiedPaths[i]+"/") {
+			return nil, fmt.Errorf("apply chunk patchset: path %q conflicts with nested path %q", modifiedPaths[i], modifiedPaths[i+1])
+		}
+	}
 
 	// Phase 1: In-memory patching, CAS verification, and post-patch syntax gating.
 	// Nothing is written to r.Store until every modified file succeeds.
@@ -683,6 +692,10 @@ func (r *Repo) ApplyChunkPatchset(baseTree object.Hash, patches []ChunkPatch) (*
 				allowSyntaxErrors = true
 				break
 			}
+		}
+
+		if err := r.validateTreePathForFile(baseTree, relPath); err != nil {
+			return nil, fmt.Errorf("apply chunk patchset: %w", err)
 		}
 
 		treeEntry, exists, err := r.treeEntryAtPath(baseTree, relPath)
@@ -888,6 +901,66 @@ func (r *Repo) ApplyChunkPatchset(baseTree object.Hash, patches []ChunkPatch) (*
 
 // --- Internal helpers ---
 
+func validateSlicePath(raw string) (string, error) {
+	clean, err := validateRepoPath(raw)
+	if err != nil {
+		return "", err
+	}
+	for _, seg := range strings.Split(clean, "/") {
+		switch strings.ToLower(seg) {
+		case ".graft", ".git", ".got", ".gts":
+			return "", fmt.Errorf("path %q targets reserved VCS directory %q", raw, seg)
+		}
+	}
+	return clean, nil
+}
+
+// validateTreePathForFile checks that relPath does not clobber an existing
+// directory, traverse through an existing file/gitlink, or case-collide with
+// an existing entry in baseTree.
+func (r *Repo) validateTreePathForFile(treeHash object.Hash, relPath string) error {
+	parts := strings.Split(relPath, "/")
+	current := treeHash
+	for i, part := range parts {
+		treeObj, err := r.Store.ReadTree(current)
+		if err != nil {
+			return fmt.Errorf("read tree %s: %w", current, err)
+		}
+		var (
+			matched object.TreeEntry
+			found   bool
+		)
+		for _, te := range treeObj.Entries {
+			if te.Name == part {
+				matched = te
+				found = true
+				break
+			}
+			if strings.EqualFold(te.Name, part) {
+				return fmt.Errorf("path %q conflicts with %q on case-insensitive filesystems", relPath, te.Name)
+			}
+		}
+		if !found {
+			return nil
+		}
+		last := i == len(parts)-1
+		if last {
+			if matched.IsDir {
+				return fmt.Errorf("path %q conflicts with existing directory", relPath)
+			}
+			if matched.Mode == object.TreeModeModule {
+				return fmt.Errorf("path %q conflicts with existing module entry", relPath)
+			}
+			return nil
+		}
+		if !matched.IsDir || matched.SubtreeHash == "" {
+			return fmt.Errorf("path %q conflicts with existing non-directory %q", relPath, strings.Join(parts[:i+1], "/"))
+		}
+		current = matched.SubtreeHash
+	}
+	return nil
+}
+
 func estimateSliceTokens(s string) int {
 	if len(s) == 0 {
 		return 0
@@ -1038,6 +1111,9 @@ func buildSliceExemplarQuery(targets []SliceTargetChunk) string {
 		if rem > 0 && t.Body != "" {
 			body := t.Body
 			if len(body) > rem {
+				for rem > 0 && !utf8.RuneStart(body[rem]) {
+					rem--
+				}
 				body = body[:rem]
 			}
 			b.WriteString(body)
@@ -1374,13 +1450,28 @@ func (r *Repo) updateTreeWithFiles(baseTree object.Hash, updates map[string]obje
 	}
 
 	subUpdates := make(map[string]map[string]object.TreeEntry)
+	directFiles := make(map[string]struct{})
 	for relPath, entry := range updates {
 		slash := strings.IndexByte(relPath, '/')
 		if slash < 0 {
+			if existing, ok := byName[relPath]; ok {
+				if existing.IsDir {
+					return "", fmt.Errorf("path %q conflicts with existing directory", relPath)
+				}
+				if existing.Mode == object.TreeModeModule {
+					return "", fmt.Errorf("path %q conflicts with existing module entry", relPath)
+				}
+			}
+			for existingName := range byName {
+				if existingName != relPath && strings.EqualFold(existingName, relPath) {
+					return "", fmt.Errorf("path %q conflicts with %q on case-insensitive filesystems", relPath, existingName)
+				}
+			}
 			entry.Name = relPath
 			entry.IsDir = false
 			entry.Mode = normalizeFileMode(entry.Mode)
 			byName[relPath] = entry
+			directFiles[relPath] = struct{}{}
 		} else {
 			dir := relPath[:slash]
 			rest := relPath[slash+1:]
@@ -1398,9 +1489,20 @@ func (r *Repo) updateTreeWithFiles(baseTree object.Hash, updates map[string]obje
 	sort.Strings(dirNames)
 
 	for _, dir := range dirNames {
+		if _, isDirectFile := directFiles[dir]; isDirectFile {
+			return "", fmt.Errorf("directory %q conflicts with file in same patchset", dir)
+		}
 		var childBase object.Hash
-		if existing, ok := byName[dir]; ok && existing.IsDir {
+		if existing, ok := byName[dir]; ok {
+			if !existing.IsDir {
+				return "", fmt.Errorf("directory %q conflicts with existing file", dir)
+			}
 			childBase = existing.SubtreeHash
+		}
+		for existingName := range byName {
+			if existingName != dir && strings.EqualFold(existingName, dir) {
+				return "", fmt.Errorf("directory %q conflicts with %q on case-insensitive filesystems", dir, existingName)
+			}
 		}
 		newSubHash, err := r.updateTreeWithFiles(childBase, subUpdates[dir])
 		if err != nil {

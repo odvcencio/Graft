@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/odvcencio/graft/pkg/entity"
 	"github.com/odvcencio/graft/pkg/object"
@@ -604,5 +605,139 @@ func TestSliceApplyChunkPatchsetSubChunkCollapse(t *testing.T) {
 	// Body-only change should report zero signature changes.
 	if len(res.SignatureChanges) != 0 {
 		t.Fatalf("expected 0 signature changes for body-only edit, got %+v", res.SignatureChanges)
+	}
+}
+
+func TestSliceRejectsReservedVCSDirsAndCaseCollisions(t *testing.T) {
+	files := map[string]string{
+		"pkg/calc.go": `package pkg
+
+func Calc(x int) int {
+	return x + 1
+}
+`,
+	}
+	r, baseTree := initSliceTestRepo(t, files)
+
+	reservedPaths := []string{
+		".graft/config",
+		".git/hooks/pre-commit",
+		".got/HEAD",
+		".gts/index.json",
+		"sub/.GRAFT/evil.go",
+		"sub/.Git/config",
+	}
+
+	for _, p := range reservedPaths {
+		if _, err := r.ReadSlice(context.Background(), baseTree, []string{p}, SliceOptions{}); err == nil {
+			t.Errorf("ReadSlice(%q) succeeded, want reserved VCS dir rejection", p)
+		}
+		if _, err := r.ReadSlice(context.Background(), baseTree, []string{p + "::Foo"}, SliceOptions{}); err == nil {
+			t.Errorf("ReadSlice(%q::Foo) succeeded, want reserved VCS dir rejection", p)
+		}
+		if _, err := r.ApplyChunkPatchset(baseTree, []ChunkPatch{
+			{
+				Path:    p,
+				Action:  ChunkPatchInsert,
+				NewBody: "malicious",
+			},
+		}); err == nil {
+			t.Errorf("ApplyChunkPatchset(%q) succeeded, want reserved VCS dir rejection", p)
+		}
+	}
+
+	// Case-collision within the same patchset batch.
+	if _, err := r.ApplyChunkPatchset(baseTree, []ChunkPatch{
+		{Path: "pkg/NewFile.go", Action: ChunkPatchInsert, NewBody: "package pkg\n\nfunc A() {}\n"},
+		{Path: "pkg/newfile.go", Action: ChunkPatchInsert, NewBody: "package pkg\n\nfunc B() {}\n"},
+	}); err == nil {
+		t.Fatal("expected case-collision error for pkg/NewFile.go vs pkg/newfile.go")
+	}
+
+	// Case-collision against an existing file in baseTree.
+	if _, err := r.ApplyChunkPatchset(baseTree, []ChunkPatch{
+		{Path: "pkg/Calc.go", Action: ChunkPatchInsert, NewBody: "package pkg\n\nfunc Other() {}\n"},
+	}); err == nil {
+		t.Fatal("expected case-collision error for pkg/Calc.go against existing pkg/calc.go")
+	}
+}
+
+func TestSliceRejectsFileDirTreeClobbering(t *testing.T) {
+	files := map[string]string{
+		"pkg/sub/a.go": `package sub
+
+func A() int {
+	return 1
+}
+`,
+	}
+	r, baseTree := initSliceTestRepo(t, files)
+
+	// 1. Inserting a file at an existing directory path must fail (never clobber subtree).
+	if _, err := r.ApplyChunkPatchset(baseTree, []ChunkPatch{
+		{
+			Path:    "pkg/sub",
+			Action:  ChunkPatchInsert,
+			NewBody: "not a directory",
+		},
+	}); err == nil {
+		t.Fatal("expected error when patching file at existing directory path pkg/sub")
+	}
+
+	// 2. Inserting a file under an existing regular file must fail (never clobber file).
+	if _, err := r.ApplyChunkPatchset(baseTree, []ChunkPatch{
+		{
+			Path:    "pkg/sub/a.go/child.go",
+			Action:  ChunkPatchInsert,
+			NewBody: "package child\n\nfunc Child() {}\n",
+		},
+	}); err == nil {
+		t.Fatal("expected error when patching file under existing regular file pkg/sub/a.go")
+	}
+
+	// 3. Batch containing both parent path and nested child path must fail.
+	if _, err := r.ApplyChunkPatchset(baseTree, []ChunkPatch{
+		{Path: "pkg/newdir", Action: ChunkPatchInsert, NewBody: "file"},
+		{Path: "pkg/newdir/nested.go", Action: ChunkPatchInsert, NewBody: "package newdir\n\nfunc X() {}\n"},
+	}); err == nil {
+		t.Fatal("expected error when batch contains conflicting file and directory path pkg/newdir")
+	}
+
+	// 4. Direct updateTreeWithFiles defense-in-depth checks.
+	dummyBlob, err := r.Store.WriteBlob(&object.Blob{Data: []byte("x")})
+	if err != nil {
+		t.Fatalf("WriteBlob: %v", err)
+	}
+	if _, err := r.updateTreeWithFiles(baseTree, map[string]object.TreeEntry{
+		"pkg/sub": {Name: "sub", Mode: object.TreeModeFile, BlobHash: dummyBlob},
+	}); err == nil {
+		t.Fatal("updateTreeWithFiles must reject overwriting directory pkg/sub with file")
+	}
+	if _, err := r.updateTreeWithFiles(baseTree, map[string]object.TreeEntry{
+		"pkg/sub/a.go/nested": {Name: "nested", Mode: object.TreeModeFile, BlobHash: dummyBlob},
+	}); err == nil {
+		t.Fatal("updateTreeWithFiles must reject overwriting file pkg/sub/a.go with directory")
+	}
+}
+
+func TestSliceExemplarQueryUTF8Truncation(t *testing.T) {
+	// Place multi-byte runes (2-byte, 3-byte, 4-byte) across the 2048-byte truncation boundary.
+	for _, sample := range []string{"é", "日", "🚀"} {
+		for pad := 0; pad < 4; pad++ {
+			body := strings.Repeat("a", pad) + strings.Repeat(sample, 1200)
+			q := buildSliceExemplarQuery([]SliceTargetChunk{
+				{
+					Name:      "UnicodeFunc",
+					Signature: "func UnicodeFunc()",
+					Body:      body,
+				},
+			})
+			if !utf8.ValidString(q) {
+				t.Fatalf("buildSliceExemplarQuery produced invalid UTF-8 for sample=%q pad=%d", sample, pad)
+			}
+			if len(q) > 2048 {
+				t.Fatalf("query len = %d, want <= 2048", len(q))
+			}
+		}
 	}
 }

@@ -246,4 +246,34 @@ func Greet(name string, v int) string {
 	if !strings.Contains(string(blob.Data), `return "hello " + name`) {
 		t.Fatalf("unexpected patched blob content:\n%s", string(blob.Data))
 	}
+
+	// 5. Patch targeting reserved VCS directory via MCP must fail closed (isError=true).
+	for _, forbiddenPath := range []string{".graft/config", ".git/hooks/pre-commit"} {
+		badParams, _ := json.Marshal(map[string]any{
+			"name": "graft_slice_patch",
+			"arguments": map[string]any{
+				"base_tree": baseTree,
+				"patches": []map[string]any{
+					{
+						"path":     forbiddenPath,
+						"action":   "insert",
+						"new_body": "pwned",
+					},
+				},
+			},
+		})
+		badResAny, rpcErr := server.handleRequest(mcpRPCRequest{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("5"),
+			Method:  "tools/call",
+			Params:  badParams,
+		})
+		if rpcErr != nil {
+			t.Fatalf("unexpected rpcErr for %q: %+v", forbiddenPath, rpcErr)
+		}
+		badRes := badResAny.(mcpToolCallResult)
+		if !badRes.IsError || len(badRes.Content) == 0 || !strings.Contains(badRes.Content[0].Text, "reserved VCS directory") {
+			t.Fatalf("expected reserved VCS directory rejection for %q, got %+v", forbiddenPath, badRes)
+		}
+	}
 }
