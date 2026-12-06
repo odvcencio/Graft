@@ -86,6 +86,9 @@ func buildBwrapScopedOverlayArgs(cfg bwrapScopedOverlayConfig) []string {
 			for _, bm := range cfg.BindMounts {
 				args = append(args, "--bind", bm[0], bm[1])
 			}
+			for _, maskPath := range cfg.ROMaskPaths {
+				args = append(args, "--ro-bind", maskPath, maskPath)
+			}
 		}
 	}
 	cwd := cfg.Cwd

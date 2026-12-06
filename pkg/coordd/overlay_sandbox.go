@@ -35,6 +35,15 @@ const (
 	OverlayChangeDeleted  OverlayChangeKind = "deleted"
 )
 
+// reservedVCSDirs are repository metadata directories that may never be leased
+// for mutation and must always be masked read-only inside sandboxes.
+var reservedVCSDirs = map[string]struct{}{
+	".graft": {},
+	".git":   {},
+	".got":   {},
+	".gts":   {},
+}
+
 // OverlaySandboxSpec configures an ephemeral per-agent scoped overlay sandbox
 // backed by a shared read-only base checkout and a tiny per-agent writable
 // upper directory.
@@ -77,8 +86,6 @@ type PreparedOverlaySandbox struct {
 	BwrapArgs      []string    `json:"bwrap_args"`
 	BindMounts     [][2]string `json:"bind_mounts,omitempty"`
 	ROMaskPaths    []string    `json:"ro_mask_paths,omitempty"`
-
-	placeholders map[string]bool
 }
 
 // probeKernelOverlay is a package-level hook for testing kernel-overlay vs
@@ -103,8 +110,9 @@ func BwrapSupportsKernelOverlay() bool {
 
 // PrepareOverlaySandbox provisions per-agent upper/, work/, and merged/
 // directories under spec.StateRoot, validates spec.LeasedPaths against path
-// traversal, and builds deterministic bwrap arguments for either kernel
-// overlayfs or the portable scoped-RW bind-mount fallback.
+// traversal, reserved VCS dirs, and symlink escapes, and builds deterministic
+// bwrap arguments for either kernel overlayfs or the portable scoped-RW
+// bind-mount fallback.
 func PrepareOverlaySandbox(spec OverlaySandboxSpec) (*PreparedOverlaySandbox, error) {
 	baseRoot, err := validateBaseRootDir(spec.BaseRootDir)
 	if err != nil {
@@ -115,13 +123,9 @@ func PrepareOverlaySandbox(spec OverlaySandboxSpec) (*PreparedOverlaySandbox, er
 		return nil, err
 	}
 
-	stateRoot := strings.TrimSpace(spec.StateRoot)
-	if stateRoot == "" {
-		stateRoot = filepath.Join(baseRoot, ".graft", "coordd", "sandboxes")
-	}
-	stateRoot, err = filepath.Abs(filepath.Clean(stateRoot))
+	stateRoot, err := resolveAndValidateStateRoot(baseRoot, spec.StateRoot)
 	if err != nil {
-		return nil, fmt.Errorf("overlay sandbox: resolve state root: %w", err)
+		return nil, err
 	}
 
 	leasedPaths, err := normalizeAndValidateLeasedPaths(baseRoot, spec.LeasedPaths)
@@ -133,6 +137,9 @@ func PrepareOverlaySandbox(spec OverlaySandboxSpec) (*PreparedOverlaySandbox, er
 	relAgent, err := filepath.Rel(stateRoot, agentDir)
 	if err != nil || relAgent != agentID {
 		return nil, fmt.Errorf("overlay sandbox: invalid agent directory for %q", agentID)
+	}
+	if pathsOverlap(baseRoot, agentDir) {
+		return nil, fmt.Errorf("overlay sandbox: agent sandbox directory %q overlaps base root %q", agentDir, baseRoot)
 	}
 
 	upperDir := filepath.Join(agentDir, "upper")
@@ -166,9 +173,8 @@ func PrepareOverlaySandbox(spec OverlaySandboxSpec) (*PreparedOverlaySandbox, er
 	}
 
 	var (
-		bindMounts   [][2]string
-		roMasks      []string
-		placeholders map[string]bool
+		bindMounts [][2]string
+		roMasks    []string
 	)
 
 	if mode == OverlayModeKernel {
@@ -178,7 +184,7 @@ func PrepareOverlaySandbox(spec OverlaySandboxSpec) (*PreparedOverlaySandbox, er
 			return nil, fmt.Errorf("overlay sandbox: compute read-only masks: %w", err)
 		}
 	} else {
-		bindMounts, placeholders, err = preparePortableUpper(baseRoot, upperDir, leasedPaths)
+		bindMounts, roMasks, err = preparePortableUpper(baseRoot, upperDir, leasedPaths)
 		if err != nil {
 			_ = os.RemoveAll(agentDir)
 			return nil, fmt.Errorf("overlay sandbox: prepare portable upper: %w", err)
@@ -220,13 +226,13 @@ func PrepareOverlaySandbox(spec OverlaySandboxSpec) (*PreparedOverlaySandbox, er
 		BwrapArgs:      bwrapArgs,
 		BindMounts:     bindMounts,
 		ROMaskPaths:    roMasks,
-		placeholders:   placeholders,
 	}, nil
 }
 
 // SyncBackDiff inspects the agent's upper/ directory relative to BaseRootDir
 // and returns only mutated (added, modified, or deleted) files within
-// LeasedPaths. It never mutates BaseRootDir.
+// LeasedPaths. Symlinks inside leased paths are rejected fail-closed so an
+// untrusted agent can never exfiltrate host files. It never mutates BaseRootDir.
 func (s *PreparedOverlaySandbox) SyncBackDiff() ([]OverlayFileDiff, error) {
 	if s == nil {
 		return nil, fmt.Errorf("overlay sandbox: nil prepared sandbox")
@@ -253,7 +259,7 @@ func (s *PreparedOverlaySandbox) SyncBackDiff() ([]OverlayFileDiff, error) {
 			if info.Mode()&os.ModeCharDevice != 0 {
 				if isWithinLeasedPaths(rel, s.LeasedPaths) {
 					basePath := filepath.Join(s.BaseRootDir, filepath.FromSlash(rel))
-					if baseHash, _, err := hashFileSHA256(basePath); err == nil {
+					if baseHash, _, err := hashRegularFileSHA256(basePath); err == nil {
 						diffsByPath[rel] = OverlayFileDiff{
 							Path:     rel,
 							Kind:     OverlayChangeDeleted,
@@ -271,7 +277,7 @@ func (s *PreparedOverlaySandbox) SyncBackDiff() ([]OverlayFileDiff, error) {
 				}
 				if isWithinLeasedPaths(targetRel, s.LeasedPaths) {
 					basePath := filepath.Join(s.BaseRootDir, filepath.FromSlash(targetRel))
-					if baseHash, _, err := hashFileSHA256(basePath); err == nil {
+					if baseHash, _, err := hashRegularFileSHA256(basePath); err == nil {
 						diffsByPath[targetRel] = OverlayFileDiff{
 							Path:     targetRel,
 							Kind:     OverlayChangeDeleted,
@@ -282,14 +288,26 @@ func (s *PreparedOverlaySandbox) SyncBackDiff() ([]OverlayFileDiff, error) {
 				return nil
 			}
 
-			if info.IsDir() {
-				return nil
-			}
 			if !isWithinLeasedPaths(rel, s.LeasedPaths) {
+				if info.Mode()&os.ModeSymlink != 0 {
+					return nil
+				}
 				return nil
 			}
 
-			upperHash, size, err := hashFileSHA256(current)
+			// Fail closed on symlinks inside leased paths to prevent host file
+			// read/exfiltration during diff inspection or sync-back.
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("symlink not permitted in leased upper path %s", rel)
+			}
+			if info.IsDir() {
+				return nil
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("unsupported non-regular file in leased upper path %s", rel)
+			}
+
+			upperHash, size, err := hashRegularFileSHA256(current)
 			if err != nil {
 				return fmt.Errorf("hash upper file %s: %w", rel, err)
 			}
@@ -297,9 +315,6 @@ func (s *PreparedOverlaySandbox) SyncBackDiff() ([]OverlayFileDiff, error) {
 			basePath := filepath.Join(s.BaseRootDir, filepath.FromSlash(rel))
 			baseInfo, err := os.Lstat(basePath)
 			if os.IsNotExist(err) {
-				if s.placeholders[rel] && size == 0 {
-					return nil
-				}
 				diffsByPath[rel] = OverlayFileDiff{
 					Path:      rel,
 					Kind:      OverlayChangeAdded,
@@ -312,11 +327,14 @@ func (s *PreparedOverlaySandbox) SyncBackDiff() ([]OverlayFileDiff, error) {
 			if err != nil {
 				return fmt.Errorf("stat base file %s: %w", rel, err)
 			}
+			if baseInfo.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("symlink not permitted in leased base path %s", rel)
+			}
 			if baseInfo.IsDir() {
 				return nil
 			}
 
-			baseHash, _, err := hashFileSHA256(basePath)
+			baseHash, _, err := hashRegularFileSHA256(basePath)
 			if err != nil {
 				return fmt.Errorf("hash base file %s: %w", rel, err)
 			}
@@ -343,7 +361,7 @@ func (s *PreparedOverlaySandbox) SyncBackDiff() ([]OverlayFileDiff, error) {
 		for _, lp := range s.LeasedPaths {
 			baseTarget := filepath.Join(s.BaseRootDir, filepath.FromSlash(lp))
 			baseInfo, err := os.Lstat(baseTarget)
-			if err != nil {
+			if err != nil || baseInfo.Mode()&os.ModeSymlink != 0 {
 				continue
 			}
 			if !baseInfo.IsDir() {
@@ -352,7 +370,7 @@ func (s *PreparedOverlaySandbox) SyncBackDiff() ([]OverlayFileDiff, error) {
 				}
 				upperTarget := filepath.Join(s.UpperDir, filepath.FromSlash(lp))
 				if _, err := os.Lstat(upperTarget); os.IsNotExist(err) {
-					baseHash, _, err := hashFileSHA256(baseTarget)
+					baseHash, _, err := hashRegularFileSHA256(baseTarget)
 					if err == nil {
 						diffsByPath[lp] = OverlayFileDiff{
 							Path:     lp,
@@ -365,7 +383,7 @@ func (s *PreparedOverlaySandbox) SyncBackDiff() ([]OverlayFileDiff, error) {
 			}
 
 			walkErr := filepath.Walk(baseTarget, func(current string, info os.FileInfo, walkErr error) error {
-				if walkErr != nil || info.IsDir() {
+				if walkErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 					return walkErr
 				}
 				relOS, err := filepath.Rel(s.BaseRootDir, current)
@@ -378,7 +396,7 @@ func (s *PreparedOverlaySandbox) SyncBackDiff() ([]OverlayFileDiff, error) {
 				}
 				upperTarget := filepath.Join(s.UpperDir, filepath.FromSlash(rel))
 				if _, err := os.Lstat(upperTarget); os.IsNotExist(err) {
-					baseHash, _, err := hashFileSHA256(current)
+					baseHash, _, err := hashRegularFileSHA256(current)
 					if err == nil {
 						diffsByPath[rel] = OverlayFileDiff{
 							Path:     rel,
@@ -440,6 +458,73 @@ func validateBaseRootDir(raw string) (string, error) {
 	return abs, nil
 }
 
+func defaultOverlayStateRoot(baseRoot string) string {
+	sum := sha256.Sum256([]byte(baseRoot))
+	repoKey := hex.EncodeToString(sum[:8])
+
+	if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
+		candidate := filepath.Join(cacheDir, "graft", "coordd-sandboxes", repoKey)
+		if abs, err := filepath.Abs(filepath.Clean(candidate)); err == nil && !isSubpathOrEqual(baseRoot, abs) {
+			return abs
+		}
+	}
+	return filepath.Join(os.TempDir(), "graft-coordd-sandboxes", repoKey)
+}
+
+func resolveAndValidateStateRoot(baseRoot, rawStateRoot string) (string, error) {
+	stateRoot := strings.TrimSpace(rawStateRoot)
+	if stateRoot == "" {
+		stateRoot = defaultOverlayStateRoot(baseRoot)
+	}
+	absState, err := filepath.Abs(filepath.Clean(stateRoot))
+	if err != nil {
+		return "", fmt.Errorf("overlay sandbox: resolve state root: %w", err)
+	}
+	if isSubpathOrEqual(baseRoot, absState) {
+		return "", fmt.Errorf("overlay sandbox: state root %q must not be nested inside base root %q", absState, baseRoot)
+	}
+
+	realBase, err := filepath.EvalSymlinks(baseRoot)
+	if err != nil {
+		realBase = baseRoot
+	}
+	if realState, err := evalExistingPath(absState); err == nil {
+		if isSubpathOrEqual(realBase, realState) {
+			return "", fmt.Errorf("overlay sandbox: state root %q resolves inside base root %q", absState, baseRoot)
+		}
+	}
+	return absState, nil
+}
+
+func evalExistingPath(target string) (string, error) {
+	cur := target
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Join(parts...), nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return target, fmt.Errorf("unable to resolve %s", target)
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+	}
+}
+
+func isSubpathOrEqual(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func pathsOverlap(a, b string) bool {
+	return isSubpathOrEqual(a, b) || isSubpathOrEqual(b, a)
+}
+
 func validateSandboxAgentID(raw string) (string, error) {
 	id := strings.TrimSpace(raw)
 	if id == "" {
@@ -449,6 +534,11 @@ func validateSandboxAgentID(raw string) (string, error) {
 		return "", fmt.Errorf("overlay sandbox: invalid agent ID %q", raw)
 	}
 	return id, nil
+}
+
+func isReservedVCSSegment(seg string) bool {
+	_, reserved := reservedVCSDirs[strings.ToLower(seg)]
+	return reserved
 }
 
 func normalizeAndValidateLeasedPaths(baseRoot string, rawPaths []string) ([]string, error) {
@@ -476,11 +566,19 @@ func normalizeAndValidateLeasedPaths(baseRoot string, rawPaths []string) ([]stri
 			if seg == ".." {
 				return nil, fmt.Errorf("overlay sandbox: leased path %q escapes repository root", raw)
 			}
+			if isReservedVCSSegment(seg) {
+				return nil, fmt.Errorf("overlay sandbox: leased path %q targets reserved VCS directory %q", raw, seg)
+			}
 		}
 
 		cleaned := path.Clean(slash)
 		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
 			return nil, fmt.Errorf("overlay sandbox: leased path %q escapes repository root", raw)
+		}
+		for _, seg := range strings.Split(cleaned, "/") {
+			if isReservedVCSSegment(seg) {
+				return nil, fmt.Errorf("overlay sandbox: leased path %q targets reserved VCS directory %q", raw, seg)
+			}
 		}
 
 		target := filepath.Join(baseRoot, filepath.FromSlash(cleaned))
@@ -526,30 +624,113 @@ func normalizeAndValidateLeasedPaths(baseRoot string, rawPaths []string) ([]stri
 func verifyNoSymlinkEscape(baseRoot, realBase, relSlash string) error {
 	parts := strings.Split(relSlash, "/")
 	cur := baseRoot
-	for _, part := range parts {
+	for i, part := range parts {
 		cur = filepath.Join(cur, part)
-		if _, err := os.Lstat(cur); os.IsNotExist(err) {
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
 			break
 		}
-		resolved, err := filepath.EvalSymlinks(cur)
 		if err != nil {
-			continue
+			return fmt.Errorf("lstat %q: %w", part, err)
 		}
-		rel, err := filepath.Rel(realBase, resolved)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("symlink escapes repository root")
+		if info.Mode()&os.ModeSymlink != 0 {
+			resolved, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return fmt.Errorf("dangling or unreadable symlink %q: %w", part, err)
+			}
+			rel, err := filepath.Rel(realBase, resolved)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("symlink %q escapes repository root", part)
+			}
+			if i == len(parts)-1 {
+				return fmt.Errorf("symlink not permitted as leased target %q", part)
+			}
 		}
 	}
 	return nil
 }
 
 func computeKernelOverlayROMasks(baseRoot string, leasedPaths []string) ([]string, error) {
+	maskSet := make(map[string]struct{})
+	addMask := func(absPath string) {
+		maskSet[absPath] = struct{}{}
+	}
+
+	// Always mask reserved VCS directories (.graft, .git, .got, .gts) when present.
+	for vcsDir := range reservedVCSDirs {
+		vcsPath := filepath.Join(baseRoot, vcsDir)
+		if _, err := os.Lstat(vcsPath); err == nil {
+			addMask(vcsPath)
+		}
+	}
+
 	if len(leasedPaths) == 0 {
-		return []string{baseRoot}, nil
+		addMask(baseRoot)
+	} else {
+		leasedSet := make(map[string]bool, len(leasedPaths))
+		ancestorSet := map[string]bool{".": true}
+
+		for _, lp := range leasedPaths {
+			leasedSet[lp] = true
+			cur := path.Dir(lp)
+			for cur != "." && cur != "/" && cur != "" {
+				ancestorSet[cur] = true
+				cur = path.Dir(cur)
+			}
+		}
+
+		ancestors := make([]string, 0, len(ancestorSet))
+		for dir := range ancestorSet {
+			ancestors = append(ancestors, dir)
+		}
+		sort.Strings(ancestors)
+
+		for _, dir := range ancestors {
+			absDir := baseRoot
+			if dir != "." {
+				absDir = filepath.Join(baseRoot, filepath.FromSlash(dir))
+			}
+			entries, err := os.ReadDir(absDir)
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return nil, err
+			}
+			for _, entry := range entries {
+				childRel := entry.Name()
+				if dir != "." {
+					childRel = dir + "/" + entry.Name()
+				}
+				if leasedSet[childRel] || ancestorSet[childRel] {
+					continue
+				}
+				addMask(filepath.Join(baseRoot, filepath.FromSlash(childRel)))
+			}
+		}
+	}
+
+	masks := make([]string, 0, len(maskSet))
+	for m := range maskSet {
+		masks = append(masks, m)
+	}
+	sort.Strings(masks)
+	return masks, nil
+}
+
+// preparePortableUpper binds writable copies of leased directories and leased
+// parent directories into upper/ while emitting --ro-bind masks for unleased
+// sibling entries. Binding leased parent directories ensures creating new
+// leased files, unlink, and atomic temp-file rename work cleanly inside bwrap
+// without mutating the shared read-only BaseRootDir.
+func preparePortableUpper(baseRoot, upperDir string, leasedPaths []string) ([][2]string, []string, error) {
+	if len(leasedPaths) == 0 {
+		return nil, nil, nil
 	}
 
 	leasedSet := make(map[string]bool, len(leasedPaths))
-	ancestorSet := map[string]bool{".": true}
+	ancestorSet := make(map[string]bool)
+	mountDirSet := make(map[string]bool)
 
 	for _, lp := range leasedPaths {
 		leasedSet[lp] = true
@@ -558,80 +739,197 @@ func computeKernelOverlayROMasks(baseRoot string, leasedPaths []string) ([]strin
 			ancestorSet[cur] = true
 			cur = path.Dir(cur)
 		}
-	}
+		ancestorSet["."] = true
 
-	ancestors := make([]string, 0, len(ancestorSet))
-	for dir := range ancestorSet {
-		ancestors = append(ancestors, dir)
-	}
-	sort.Strings(ancestors)
-
-	var masks []string
-	for _, dir := range ancestors {
-		absDir := baseRoot
-		if dir != "." {
-			absDir = filepath.Join(baseRoot, filepath.FromSlash(dir))
-		}
-		entries, err := os.ReadDir(absDir)
-		if err != nil {
-			if os.IsNotExist(err) {
+		baseTarget := filepath.Join(baseRoot, filepath.FromSlash(lp))
+		info, err := os.Lstat(baseTarget)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return nil, nil, fmt.Errorf("symlink not permitted in leased path %s", lp)
+			}
+			if info.IsDir() {
+				mountDirSet[lp] = true
 				continue
 			}
-			return nil, err
-		}
-		for _, entry := range entries {
-			childRel := entry.Name()
-			if dir != "." {
-				childRel = dir + "/" + entry.Name()
-			}
-			if leasedSet[childRel] || ancestorSet[childRel] {
-				continue
-			}
-			masks = append(masks, filepath.Join(baseRoot, filepath.FromSlash(childRel)))
-		}
-	}
-
-	sort.Strings(masks)
-	return masks, nil
-}
-
-func preparePortableUpper(baseRoot, upperDir string, leasedPaths []string) ([][2]string, map[string]bool, error) {
-	bindMounts := make([][2]string, 0, len(leasedPaths))
-	placeholders := make(map[string]bool)
-
-	for _, rel := range leasedPaths {
-		basePath := filepath.Join(baseRoot, filepath.FromSlash(rel))
-		upperPath := filepath.Join(upperDir, filepath.FromSlash(rel))
-
-		info, err := os.Lstat(basePath)
-		if os.IsNotExist(err) {
-			if err := os.MkdirAll(filepath.Dir(upperPath), 0o755); err != nil {
-				return nil, nil, err
-			}
-			if err := os.WriteFile(upperPath, nil, 0o644); err != nil {
-				return nil, nil, err
-			}
-			placeholders[rel] = true
-			bindMounts = append(bindMounts, [2]string{upperPath, basePath})
-			continue
-		}
-		if err != nil {
+		} else if !os.IsNotExist(err) {
 			return nil, nil, err
 		}
 
-		if info.IsDir() {
-			if err := copyDirIntoUpper(basePath, upperPath); err != nil {
+		// File (existing or brand-new) or new directory: bind its nearest
+		// existing ancestor directory RW and ro-mask all unleased siblings.
+		mountDir := nearestExistingAncestorDir(baseRoot, lp)
+		mountDirSet[mountDir] = true
+	}
+
+	// Collapse nested mount dirs (e.g. if "." or "pkg" is mounted RW, it already
+	// covers "pkg/single").
+	rawMountDirs := make([]string, 0, len(mountDirSet))
+	for dir := range mountDirSet {
+		rawMountDirs = append(rawMountDirs, dir)
+	}
+	sort.Strings(rawMountDirs)
+
+	mountDirs := make([]string, 0, len(rawMountDirs))
+	for _, candidate := range rawMountDirs {
+		covered := false
+		for _, parent := range mountDirs {
+			if parent == "." || strings.HasPrefix(candidate, parent+"/") {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			mountDirs = append(mountDirs, candidate)
+		}
+	}
+
+	bindMounts := make([][2]string, 0, len(mountDirs))
+	roMaskSet := make(map[string]struct{})
+
+	for _, mountRel := range mountDirs {
+		baseMount := baseRoot
+		upperMount := upperDir
+		if mountRel != "." {
+			baseMount = filepath.Join(baseRoot, filepath.FromSlash(mountRel))
+			upperMount = filepath.Join(upperDir, filepath.FromSlash(mountRel))
+		}
+
+		if leasedSet[mountRel] {
+			if err := copyDirIntoUpper(baseMount, upperMount); err != nil {
 				return nil, nil, err
 			}
 		} else {
-			if err := copyFileIntoUpper(basePath, upperPath, info.Mode().Perm()); err != nil {
+			if err := stageScopedParentDir(baseRoot, upperDir, mountRel, leasedSet, ancestorSet, roMaskSet); err != nil {
 				return nil, nil, err
 			}
 		}
-		bindMounts = append(bindMounts, [2]string{upperPath, basePath})
+		bindMounts = append(bindMounts, [2]string{upperMount, baseMount})
 	}
 
-	return bindMounts, placeholders, nil
+	// Ensure parent directories exist inside upper/ for any brand-new leased
+	// paths whose intermediate directories do not yet exist in BaseRootDir.
+	for _, lp := range leasedPaths {
+		parentRel := path.Dir(lp)
+		if parentRel != "." {
+			if err := os.MkdirAll(filepath.Join(upperDir, filepath.FromSlash(parentRel)), 0o755); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+
+	roMasks := make([]string, 0, len(roMaskSet))
+	for m := range roMaskSet {
+		roMasks = append(roMasks, m)
+	}
+	sort.Strings(roMasks)
+	return bindMounts, roMasks, nil
+}
+
+func nearestExistingAncestorDir(baseRoot, relSlash string) string {
+	cur := path.Dir(relSlash)
+	for cur != "." && cur != "/" && cur != "" {
+		abs := filepath.Join(baseRoot, filepath.FromSlash(cur))
+		if info, err := os.Lstat(abs); err == nil && info.IsDir() {
+			return cur
+		}
+		cur = path.Dir(cur)
+	}
+	return "."
+}
+
+func stageScopedParentDir(
+	baseRoot, upperDir, dirRel string,
+	leasedSet, ancestorSet map[string]bool,
+	roMaskSet map[string]struct{},
+) error {
+	baseDir := baseRoot
+	upperTargetDir := upperDir
+	if dirRel != "." {
+		baseDir = filepath.Join(baseRoot, filepath.FromSlash(dirRel))
+		upperTargetDir = filepath.Join(upperDir, filepath.FromSlash(dirRel))
+	}
+	if err := os.MkdirAll(upperTargetDir, 0o755); err != nil {
+		return err
+	}
+
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+
+	for _, entry := range entries {
+		name := entry.Name()
+		childRel := name
+		if dirRel != "." {
+			childRel = dirRel + "/" + name
+		}
+		baseChild := filepath.Join(baseRoot, filepath.FromSlash(childRel))
+		upperChild := filepath.Join(upperDir, filepath.FromSlash(childRel))
+
+		info, err := os.Lstat(baseChild)
+		if err != nil {
+			return err
+		}
+
+		if leasedSet[childRel] {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("symlink not permitted in leased path %s", childRel)
+			}
+			if info.IsDir() {
+				if err := copyDirIntoUpper(baseChild, upperChild); err != nil {
+					return err
+				}
+			} else {
+				if err := copyFileIntoUpper(baseChild, upperChild, info.Mode().Perm()); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+
+		if ancestorSet[childRel] && info.IsDir() {
+			if err := stageScopedParentDir(baseRoot, upperDir, childRel, leasedSet, ancestorSet, roMaskSet); err != nil {
+				return err
+			}
+			continue
+		}
+
+		// Unleased sibling entry: create an empty mountpoint stub inside upper/
+		// and mask the base entry read-only over it.
+		if info.Mode()&os.ModeSymlink != 0 {
+			// Skip masking broken symlinks; for valid symlinks, create a stub matching target type.
+			statInfo, err := os.Stat(baseChild)
+			if err != nil {
+				continue
+			}
+			if statInfo.IsDir() {
+				if err := os.MkdirAll(upperChild, 0o755); err != nil {
+					return err
+				}
+			} else {
+				if err := os.WriteFile(upperChild, nil, 0o444); err != nil {
+					return err
+				}
+			}
+			roMaskSet[baseChild] = struct{}{}
+			continue
+		}
+
+		if info.IsDir() {
+			if err := os.MkdirAll(upperChild, 0o755); err != nil {
+				return err
+			}
+		} else {
+			if err := os.WriteFile(upperChild, nil, 0o444); err != nil {
+				return err
+			}
+		}
+		roMaskSet[baseChild] = struct{}{}
+	}
+	return nil
 }
 
 func copyDirIntoUpper(srcDir, dstDir string) error {
@@ -643,19 +941,15 @@ func copyDirIntoUpper(srcDir, dstDir string) error {
 		if err != nil {
 			return err
 		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink not permitted in leased directory: %s", filepath.ToSlash(rel))
+		}
 		target := filepath.Join(dstDir, rel)
 		if info.IsDir() {
 			return os.MkdirAll(target, info.Mode().Perm()|0o700)
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			linkTarget, err := os.Readlink(current)
-			if err != nil {
-				return err
-			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
-			}
-			return os.Symlink(linkTarget, target)
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("unsupported non-regular file in leased directory: %s", filepath.ToSlash(rel))
 		}
 		return copyFileIntoUpper(current, target, info.Mode().Perm())
 	})
@@ -694,7 +988,18 @@ func isWithinLeasedPaths(relSlash string, leasedPaths []string) bool {
 	return false
 }
 
-func hashFileSHA256(filePath string) (string, int64, error) {
+func hashRegularFileSHA256(filePath string) (string, int64, error) {
+	info, err := os.Lstat(filePath)
+	if err != nil {
+		return "", 0, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", 0, fmt.Errorf("refusing to hash symlink %s", filePath)
+	}
+	if !info.Mode().IsRegular() {
+		return "", 0, fmt.Errorf("refusing to hash non-regular file %s", filePath)
+	}
+
 	f, err := os.Open(filePath)
 	if err != nil {
 		return "", 0, err

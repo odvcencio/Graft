@@ -2,6 +2,7 @@ package coordd
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -195,16 +196,21 @@ func TestPrepareOverlaySandbox_PortableFallbackAndSyncBackDiff(t *testing.T) {
 		t.Fatalf("LeasedPaths = %v, want %v", sb.LeasedPaths, wantLeased)
 	}
 
-	// Verify portable bwrap args: --ro-bind base base + per-leased --bind upper/path base/path.
+	// Verify portable bwrap args: --ro-bind base base + per-leased/parent --bind + unleased sibling --ro-bind mask.
 	if !hasArgSequence(sb.BwrapArgs, "--ro-bind", sb.BaseRootDir, sb.BaseRootDir) {
 		t.Fatalf("missing base ro-bind in %v", sb.BwrapArgs)
 	}
-	for _, rel := range wantLeased {
+	wantBinds := []string{"pkg/alpha", "pkg/single"}
+	for _, rel := range wantBinds {
 		u := filepath.Join(sb.UpperDir, filepath.FromSlash(rel))
 		b := filepath.Join(sb.BaseRootDir, filepath.FromSlash(rel))
 		if !hasArgSequence(sb.BwrapArgs, "--bind", u, b) {
 			t.Fatalf("missing scoped RW bind for %s in %v", rel, sb.BwrapArgs)
 		}
+	}
+	siblingBase := filepath.Join(sb.BaseRootDir, "pkg", "single", "sibling.go")
+	if !hasArgSequence(sb.BwrapArgs, "--ro-bind", siblingBase, siblingBase) {
+		t.Fatalf("expected unleased sibling %s to be --ro-bind masked in %v", siblingBase, sb.BwrapArgs)
 	}
 
 	// Before any mutations, SyncBackDiff must report 0 diffs (even though leased files were copied into upper/).
@@ -346,5 +352,222 @@ func TestPrepareOverlaySandbox_RejectsPathTraversalAndInvalidSpecs(t *testing.T)
 		if err == nil {
 			t.Fatalf("expected PrepareOverlaySandbox to reject agent ID %q", badID)
 		}
+	}
+}
+
+func TestPrepareOverlaySandbox_RejectsSymlinksAndDanglingLinks(t *testing.T) {
+	base := setupOverlayTestBase(t)
+	stateRoot := t.TempDir()
+	hostSecretDir := t.TempDir()
+	hostSecret := filepath.Join(hostSecretDir, "host-secret.txt")
+	if err := os.WriteFile(hostSecret, []byte("TOP-SECRET"), 0o600); err != nil {
+		t.Fatalf("write host secret: %v", err)
+	}
+
+	// 1. Dangling symlink in BaseRootDir must fail closed (not be ignored).
+	dangling := filepath.Join(base, "dangling-link")
+	if err := os.Symlink(filepath.Join(hostSecretDir, "does-not-exist"), dangling); err != nil {
+		t.Fatalf("symlink dangling: %v", err)
+	}
+	if _, err := PrepareOverlaySandbox(OverlaySandboxSpec{
+		BaseRootDir: base,
+		AgentID:     "agent-dangling",
+		StateRoot:   stateRoot,
+		LeasedPaths: []string{"dangling-link/file.txt"},
+		Command:     []string{"true"},
+	}); err == nil {
+		t.Fatal("expected PrepareOverlaySandbox to fail closed on dangling symlink ancestor")
+	}
+
+	// 2. Symlink inside a leased directory must be rejected by copyDirIntoUpper.
+	dirWithLink := filepath.Join(base, "pkg", "beta", "evil-link")
+	if err := os.Symlink(hostSecret, dirWithLink); err != nil {
+		t.Fatalf("symlink inside dir: %v", err)
+	}
+	if _, err := PrepareOverlaySandbox(OverlaySandboxSpec{
+		BaseRootDir: base,
+		AgentID:     "agent-dir-symlink",
+		StateRoot:   stateRoot,
+		LeasedPaths: []string{"pkg/beta"},
+		Command:     []string{"true"},
+	}); err == nil {
+		t.Fatal("expected PrepareOverlaySandbox to reject symlink inside leased directory")
+	}
+
+	// 3. Symlink planted by sandboxed agent inside upper/ leased path must be rejected by SyncBackDiff.
+	sb, err := PrepareOverlaySandbox(OverlaySandboxSpec{
+		BaseRootDir: base,
+		AgentID:     "agent-upper-symlink",
+		StateRoot:   stateRoot,
+		LeasedPaths: []string{"pkg/single/target.go"},
+		Command:     []string{"true"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareOverlaySandbox: %v", err)
+	}
+	defer sb.Cleanup()
+
+	upperTarget := filepath.Join(sb.UpperDir, "pkg", "single", "target.go")
+	if err := os.Remove(upperTarget); err != nil {
+		t.Fatalf("remove upper target: %v", err)
+	}
+	if err := os.Symlink(hostSecret, upperTarget); err != nil {
+		t.Fatalf("plant upper symlink: %v", err)
+	}
+	if diffs, err := sb.SyncBackDiff(); err == nil {
+		t.Fatalf("expected SyncBackDiff to reject symlink in leased upper path, got diffs=%+v", diffs)
+	}
+}
+
+func TestPrepareOverlaySandbox_RejectsReservedVCSAndNestedStateRoot(t *testing.T) {
+	origProbe := probeKernelOverlay
+	probeKernelOverlay = func() bool { return true }
+	t.Cleanup(func() { probeKernelOverlay = origProbe })
+
+	base := setupOverlayTestBase(t)
+	if err := os.MkdirAll(filepath.Join(base, ".graft"), 0o755); err != nil {
+		t.Fatalf("mkdir .graft: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	stateRoot := t.TempDir()
+
+	reservedPaths := []string{
+		".graft",
+		".graft/config",
+		".git",
+		".git/hooks/pre-commit",
+		".got/state",
+		".gts/index",
+		"pkg/.GIT/config",
+	}
+	for _, p := range reservedPaths {
+		if _, err := PrepareOverlaySandbox(OverlaySandboxSpec{
+			BaseRootDir: base,
+			AgentID:     "agent-vcs",
+			StateRoot:   stateRoot,
+			LeasedPaths: []string{p},
+			Command:     []string{"true"},
+		}); err == nil {
+			t.Fatalf("expected PrepareOverlaySandbox to reject reserved VCS path %q", p)
+		}
+	}
+
+	// Reject StateRoot nested inside BaseRootDir (including equal to BaseRootDir).
+	for _, nested := range []string{base, filepath.Join(base, ".graft", "coordd", "sandboxes")} {
+		if _, err := PrepareOverlaySandbox(OverlaySandboxSpec{
+			BaseRootDir: base,
+			AgentID:     "agent-nested",
+			StateRoot:   nested,
+			LeasedPaths: []string{"pkg/single/target.go"},
+			Command:     []string{"true"},
+		}); err == nil {
+			t.Fatalf("expected PrepareOverlaySandbox to reject nested StateRoot %q", nested)
+		}
+	}
+
+	// Default empty StateRoot must resolve OUTSIDE BaseRootDir, and kernel overlay
+	// mode must always --ro-bind mask .graft and .git.
+	sb, err := PrepareOverlaySandbox(OverlaySandboxSpec{
+		BaseRootDir:      base,
+		AgentID:          "agent-default-state",
+		StateRoot:        "",
+		LeasedPaths:      []string{"pkg/single/target.go"},
+		UseKernelOverlay: true,
+		Command:          []string{"true"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareOverlaySandbox(default state root): %v", err)
+	}
+	defer sb.Cleanup()
+
+	if isSubpathOrEqual(sb.BaseRootDir, sb.StateRoot) {
+		t.Fatalf("default StateRoot %q must be outside BaseRootDir %q", sb.StateRoot, sb.BaseRootDir)
+	}
+	for _, vcs := range []string{filepath.Join(sb.BaseRootDir, ".graft"), filepath.Join(sb.BaseRootDir, ".git")} {
+		if !hasArgSequence(sb.BwrapArgs, "--ro-bind", vcs, vcs) {
+			t.Fatalf("expected reserved VCS dir %s to be --ro-bind masked in %v", vcs, sb.BwrapArgs)
+		}
+	}
+}
+
+func TestPrepareOverlaySandbox_RealBwrapPortableScopedRW(t *testing.T) {
+	if _, err := exec.LookPath("bwrap"); err != nil {
+		t.Skip("bwrap not installed")
+	}
+	if err := exec.Command("bwrap", "--new-session", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--", "/bin/true").Run(); err != nil {
+		t.Skipf("bwrap userns unavailable on host: %v", err)
+	}
+
+	base := setupOverlayTestBase(t)
+	if err := os.MkdirAll(filepath.Join(base, ".graft"), 0o755); err != nil {
+		t.Fatalf("mkdir .graft: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(base, ".graft", "config"), []byte("safe=true\n"), 0o644); err != nil {
+		t.Fatalf("write .graft/config: %v", err)
+	}
+	stateRoot := t.TempDir()
+
+	script := strings.Join([]string{
+		"set -e",
+		// 1. Create a brand-new leased file in pkg/single
+		"printf 'package single\\n\\nfunc BrandNew() int { return 7 }\\n' > pkg/single/brand_new.go",
+		// 2. Atomic temp-file + rename over existing leased file pkg/single/target.go
+		"printf 'package single\\n\\nfunc Target() int { return 88 }\\n' > pkg/single/.target.tmp",
+		"mv pkg/single/.target.tmp pkg/single/target.go",
+		// 3. Unlink existing leased file inside pkg/alpha
+		"rm pkg/alpha/delete.go",
+		// 4. Verify unleased sibling is strictly read-only
+		"if (echo hacked >> pkg/single/sibling.go) 2>/dev/null; then exit 11; fi",
+		// 5. Verify .graft is strictly read-only
+		"if (echo hacked >> .graft/config) 2>/dev/null; then exit 12; fi",
+	}, "\n")
+
+	sb, err := PrepareOverlaySandbox(OverlaySandboxSpec{
+		BaseRootDir: base,
+		AgentID:     "agent-live-bwrap",
+		StateRoot:   stateRoot,
+		LeasedPaths: []string{"pkg/alpha", "pkg/single/target.go", "pkg/single/brand_new.go"},
+		Command:     []string{"/bin/sh", "-c", script},
+	})
+	if err != nil {
+		t.Fatalf("PrepareOverlaySandbox: %v", err)
+	}
+	defer sb.Cleanup()
+
+	cmd := exec.Command("bwrap", sb.BwrapArgs...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("bwrap execution failed: %v\noutput:\n%s\nargs: %v", err, string(out), sb.BwrapArgs)
+	}
+
+	diffs, err := sb.SyncBackDiff()
+	if err != nil {
+		t.Fatalf("SyncBackDiff: %v", err)
+	}
+	byPath := make(map[string]OverlayFileDiff, len(diffs))
+	for _, d := range diffs {
+		byPath[d.Path] = d
+	}
+	if len(diffs) != 3 {
+		t.Fatalf("expected 3 leased diffs, got %d: %+v", len(diffs), diffs)
+	}
+	if byPath["pkg/alpha/delete.go"].Kind != OverlayChangeDeleted {
+		t.Fatalf("expected pkg/alpha/delete.go deleted, got %+v", byPath["pkg/alpha/delete.go"])
+	}
+	if byPath["pkg/single/brand_new.go"].Kind != OverlayChangeAdded {
+		t.Fatalf("expected pkg/single/brand_new.go added, got %+v", byPath["pkg/single/brand_new.go"])
+	}
+	if byPath["pkg/single/target.go"].Kind != OverlayChangeModified {
+		t.Fatalf("expected pkg/single/target.go modified, got %+v", byPath["pkg/single/target.go"])
+	}
+
+	// Base checkout must remain completely untouched.
+	if _, err := os.Stat(filepath.Join(base, "pkg", "single", "brand_new.go")); !os.IsNotExist(err) {
+		t.Fatal("base checkout should not contain brand_new.go")
+	}
+	baseTarget, err := os.ReadFile(filepath.Join(base, "pkg", "single", "target.go"))
+	if err != nil || !strings.Contains(string(baseTarget), "return 4") {
+		t.Fatalf("base target.go was mutated: %q (err=%v)", string(baseTarget), err)
 	}
 }

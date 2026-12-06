@@ -586,3 +586,163 @@ func TestSpeculativeMergeMatrix_ConcurrentUpdatesRaceFree(t *testing.T) {
 		t.Fatalf("len(snap.Cells) = %d, want 6 pairwise cells", len(snap.Cells))
 	}
 }
+
+func TestSpeculativeMergeMatrix_InvalidTreeDoesNotPoison(t *testing.T) {
+	dir := t.TempDir()
+	r, err := repo.Init(dir)
+	if err != nil {
+		t.Fatalf("repo.Init: %v", err)
+	}
+
+	baseTree := buildDraftTree(t, r, map[string]string{
+		"app.go": "package app\n\nfunc Run() int { return 0 }\n",
+	})
+	validTree := buildDraftTree(t, r, map[string]string{
+		"app.go": "package app\n\nfunc Run() int { return 1 }\n",
+	})
+
+	matrix := NewSpeculativeMergeMatrix(r, nil)
+	matrix.SetBaseTree(baseTree)
+
+	badHash := object.Hash("0000000000000000000000000000000000000000000000000000000000000000")
+	if _, err := matrix.UpdateAgentDraft("bad-agent", badHash); err == nil {
+		t.Fatal("expected UpdateAgentDraft to reject nonexistent draft tree hash")
+	}
+
+	// Matrix must NOT have been poisoned with bad-agent.
+	if snap := matrix.Snapshot(); len(snap.Agents) != 0 {
+		t.Fatalf("expected 0 active agents after rejected draft, got %+v", snap.Agents)
+	}
+
+	// Subsequent valid agent updates must succeed cleanly.
+	if _, err := matrix.UpdateAgentDraft("good-agent", validTree); err != nil {
+		t.Fatalf("UpdateAgentDraft(good-agent) failed after rejected bad draft: %v", err)
+	}
+}
+
+func TestSpeculativeMergeMatrix_RapidLeapfrogConverges(t *testing.T) {
+	dir := t.TempDir()
+	r, err := repo.Init(dir)
+	if err != nil {
+		t.Fatalf("repo.Init: %v", err)
+	}
+
+	baseTree := buildDraftTree(t, r, map[string]string{
+		"a.go": "package app\n\nfunc A() int { return 0 }\n",
+		"b.go": "package app\n\nfunc B() int { return 0 }\n",
+	})
+
+	const rounds = 8
+	draftsA := make([]object.Hash, rounds)
+	draftsB := make([]object.Hash, rounds)
+	for i := 0; i < rounds; i++ {
+		draftsA[i] = buildDraftTree(t, r, map[string]string{
+			"a.go": fmt.Sprintf("package app\n\nfunc A() int { return %d }\n", i+1),
+			"b.go": "package app\n\nfunc B() int { return 0 }\n",
+		})
+		draftsB[i] = buildDraftTree(t, r, map[string]string{
+			"a.go": "package app\n\nfunc A() int { return 0 }\n",
+			"b.go": fmt.Sprintf("package app\n\nfunc B() int { return %d }\n", i+1),
+		})
+	}
+
+	matrix := NewSpeculativeMergeMatrix(r, nil)
+	matrix.SetBaseTree(baseTree)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for _, h := range draftsA {
+			if _, err := matrix.UpdateAgentDraft("agent-a", h); err != nil {
+				t.Errorf("agent-a update: %v", err)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for _, h := range draftsB {
+			if _, err := matrix.UpdateAgentDraft("agent-b", h); err != nil {
+				t.Errorf("agent-b update: %v", err)
+			}
+		}
+	}()
+	wg.Wait()
+
+	snap := matrix.Snapshot()
+	cell, ok := snap.Cell("agent-a", "agent-b")
+	if !ok {
+		t.Fatal("expected pairwise cell (agent-a, agent-b) after concurrent leapfrog updates")
+	}
+	wantA := draftsA[rounds-1]
+	wantB := draftsB[rounds-1]
+	if cell.TreeA != wantA || cell.TreeB != wantB {
+		t.Fatalf("cell did not converge to latest drafts: got (%s, %s), want (%s, %s)", cell.TreeA, cell.TreeB, wantA, wantB)
+	}
+	if cell.Status != CellStatusClean {
+		t.Fatalf("cell status = %q, want %q", cell.Status, CellStatusClean)
+	}
+}
+
+func TestDaemonRunOnce_EmitsFeedAdvancedForShardedFeeds(t *testing.T) {
+	dir := t.TempDir()
+	r, err := repo.Init(dir)
+	if err != nil {
+		t.Fatalf("repo.Init: %v", err)
+	}
+	c := coord.New(r, coord.DefaultConfig)
+	d := New(r, c, Options{})
+
+	// First run with no feeds yet.
+	if _, err := d.RunOnce(); err != nil {
+		t.Fatalf("first RunOnce: %v", err)
+	}
+
+	// Write a sharded feed ref plus a transient .lock file that must be ignored.
+	feedsDir := filepath.Join(r.GraftDir, "refs", "coord", "feeds")
+	if err := os.MkdirAll(feedsDir, 0o755); err != nil {
+		t.Fatalf("mkdir feeds dir: %v", err)
+	}
+	tip1 := strings.Repeat("a", 64)
+	if err := os.WriteFile(filepath.Join(feedsDir, "agent-alpha"), []byte(tip1+"\n"), 0o644); err != nil {
+		t.Fatalf("write sharded feed ref: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(feedsDir, "agent-alpha.lock"), []byte("lock"), 0o644); err != nil {
+		t.Fatalf("write lockfile: %v", err)
+	}
+
+	events1, err := d.RunOnce()
+	if err != nil {
+		t.Fatalf("second RunOnce: %v", err)
+	}
+	sawAdvance1 := false
+	for _, ev := range events1 {
+		if ev.Type == "feed_advanced" {
+			sawAdvance1 = true
+			break
+		}
+	}
+	if !sawAdvance1 {
+		t.Fatalf("expected feed_advanced event when sharded feed ref appears, got %+v", events1)
+	}
+
+	// Advance sharded feed tip to a new hash and verify another feed_advanced fires.
+	tip2 := strings.Repeat("b", 64)
+	if err := os.WriteFile(filepath.Join(feedsDir, "agent-alpha"), []byte(tip2+"\n"), 0o644); err != nil {
+		t.Fatalf("update sharded feed ref: %v", err)
+	}
+	events2, err := d.RunOnce()
+	if err != nil {
+		t.Fatalf("third RunOnce: %v", err)
+	}
+	sawAdvance2 := false
+	for _, ev := range events2 {
+		if ev.Type == "feed_advanced" {
+			sawAdvance2 = true
+			break
+		}
+	}
+	if !sawAdvance2 {
+		t.Fatalf("expected feed_advanced event when sharded feed tip advances, got %+v", events2)
+	}
+}

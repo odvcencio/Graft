@@ -609,10 +609,7 @@ func (d *Daemon) collectState() (*State, []repo.StatusEntry, error) {
 	}
 	worktree := summarizeWorktree(statusEntries)
 
-	feedHead := ""
-	if h, err := d.repo.ResolveRef("refs/coord/feed/head"); err == nil {
-		feedHead = string(h)
-	}
+	feedHead := collectFeedHeadDigest(d.repo)
 
 	return &State{
 		ActiveAgentID: activeAgentID,
@@ -625,6 +622,66 @@ func (d *Daemon) collectState() (*State, []repo.StatusEntry, error) {
 		PresenceCount: len(presence),
 		Worktree:      worktree,
 	}, statusEntries, nil
+}
+
+// collectFeedHeadDigest computes a deterministic fingerprint across all sharded
+// per-agent feed tips (refs/coord/feeds/*) plus the legacy refs/coord/feed/head
+// ref so Daemon.RunOnce reliably emits feed_advanced events for both layouts.
+func collectFeedHeadDigest(r *repo.Repo) string {
+	if r == nil {
+		return ""
+	}
+	tips := make(map[string]string)
+	if h, err := r.ResolveRef("refs/coord/feed/head"); err == nil && strings.TrimSpace(string(h)) != "" {
+		tips["refs/coord/feed/head"] = strings.TrimSpace(string(h))
+	}
+
+	refsBase := r.GraftDir
+	if r.CommonDir != "" {
+		refsBase = r.CommonDir
+	}
+	feedsDir := filepath.Join(refsBase, "refs", "coord", "feeds")
+	if entries, err := os.ReadDir(feedsDir); err == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || strings.HasSuffix(name, ".lock") || strings.HasPrefix(name, "_") {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(feedsDir, name))
+			if err != nil {
+				continue
+			}
+			hashStr := strings.TrimSpace(string(data))
+			if err := object.ValidateHash(hashStr); err != nil {
+				continue
+			}
+			tips["refs/coord/feeds/"+name] = hashStr
+		}
+	}
+
+	if len(tips) == 0 {
+		return ""
+	}
+	if len(tips) == 1 {
+		if legacy, ok := tips["refs/coord/feed/head"]; ok {
+			return legacy
+		}
+	}
+
+	keys := make([]string, 0, len(tips))
+	for k := range tips {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(tips[k])
+		b.WriteByte('\n')
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
 }
 
 func summarizeWorktree(entries []repo.StatusEntry) WorktreeSummary {

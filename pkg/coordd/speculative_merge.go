@@ -116,6 +116,12 @@ type pairKey struct {
 	agentB string
 }
 
+type matrixCellEntry struct {
+	cell MatrixCell
+	seqA uint64
+	seqB uint64
+}
+
 // SpeculativeMergeMatrix continuously maintains an N x N pairwise speculative
 // merge table across active agents' staged/draft trees using Layer 1's pure
 // object-store repo.MergeTrees.
@@ -126,7 +132,7 @@ type SpeculativeMergeMatrix struct {
 	baseTree    object.Hash
 	seq         uint64
 	drafts      map[string]agentDraftEntry
-	cells       map[pairKey]MatrixCell
+	cells       map[pairKey]matrixCellEntry
 	updatedAt   time.Time
 }
 
@@ -137,7 +143,7 @@ func NewSpeculativeMergeMatrix(r *repo.Repo, onCollision func(SpeculativeCollisi
 		repo:        r,
 		onCollision: onCollision,
 		drafts:      make(map[string]agentDraftEntry),
-		cells:       make(map[pairKey]MatrixCell),
+		cells:       make(map[pairKey]matrixCellEntry),
 	}
 }
 
@@ -151,7 +157,7 @@ func (m *SpeculativeMergeMatrix) SetBaseTree(treeHash object.Hash) {
 		return
 	}
 	m.baseTree = treeHash
-	m.cells = make(map[pairKey]MatrixCell)
+	m.cells = make(map[pairKey]matrixCellEntry)
 	m.updatedAt = time.Now().UTC()
 }
 
@@ -195,6 +201,12 @@ func (m *SpeculativeMergeMatrix) UpdateAgentDraft(agentID string, draftTreeHash 
 	}
 	if m.repo == nil {
 		return nil, fmt.Errorf("speculative merge matrix: nil repository")
+	}
+
+	// Validate draft tree exists in the object store BEFORE mutating m.drafts
+	// so an invalid hash can never poison active matrix state.
+	if _, err := m.repo.Store.ReadTree(draftTreeHash); err != nil {
+		return nil, fmt.Errorf("speculative merge matrix: invalid draft tree %s: %w", draftTreeHash, err)
 	}
 
 	type peerSnapshot struct {
@@ -241,69 +253,144 @@ func (m *SpeculativeMergeMatrix) UpdateAgentDraft(agentID string, draftTreeHash 
 	onCollision := m.onCollision
 	m.mu.Unlock()
 
-	sort.Slice(peers, func(i, j int) bool {
-		return peers[i].agentID < peers[j].agentID
-	})
-
 	type computedCell struct {
 		key      pairKey
 		otherID  string
 		otherSeq uint64
+		seqA     uint64
+		seqB     uint64
 		cell     MatrixCell
 	}
-	computed := make([]computedCell, 0, len(peers))
 
-	for _, peer := range peers {
-		a, b := canonicalPair(agentID, peer.agentID)
-		treeA, treeB := draftTreeHash, peer.treeHash
-		if a != agentID {
-			treeA, treeB = peer.treeHash, draftTreeHash
-		}
+	const maxLeapfrogRounds = 8
+	finalByPair := make(map[pairKey][]SpeculativeCollision)
 
-		res, err := m.repo.MergeTrees(baseTree, treeA, treeB)
-		if err != nil {
-			return nil, fmt.Errorf("speculative merge (%s vs %s): %w", a, b, err)
-		}
-
-		checkedAt := time.Now().UTC()
-		collisions := classifyTreeMergeCollisions(baseTree, a, b, treeA, treeB, res, checkedAt)
-		status := deriveCellStatus(res, collisions)
-
-		computed = append(computed, computedCell{
-			key:      pairKey{agentA: a, agentB: b},
-			otherID:  peer.agentID,
-			otherSeq: peer.seq,
-			cell: MatrixCell{
-				AgentA:     a,
-				AgentB:     b,
-				TreeA:      treeA,
-				TreeB:      treeB,
-				Status:     status,
-				Collisions: collisions,
-				CheckedAt:  checkedAt,
-			},
+	for round := 0; round < maxLeapfrogRounds && len(peers) > 0; round++ {
+		sort.Slice(peers, func(i, j int) bool {
+			return peers[i].agentID < peers[j].agentID
 		})
+
+		computed := make([]computedCell, 0, len(peers))
+		for _, peer := range peers {
+			a, b := canonicalPair(agentID, peer.agentID)
+			treeA, treeB := draftTreeHash, peer.treeHash
+			seqA, seqB := mySeq, peer.seq
+			if a != agentID {
+				treeA, treeB = peer.treeHash, draftTreeHash
+				seqA, seqB = peer.seq, mySeq
+			}
+
+			res, err := m.repo.MergeTrees(baseTree, treeA, treeB)
+			if err != nil {
+				return nil, fmt.Errorf("speculative merge (%s vs %s): %w", a, b, err)
+			}
+
+			checkedAt := time.Now().UTC()
+			collisions := classifyTreeMergeCollisions(baseTree, a, b, treeA, treeB, res, checkedAt)
+			status := deriveCellStatus(res, collisions)
+
+			computed = append(computed, computedCell{
+				key:      pairKey{agentA: a, agentB: b},
+				otherID:  peer.agentID,
+				otherSeq: peer.seq,
+				seqA:     seqA,
+				seqB:     seqB,
+				cell: MatrixCell{
+					AgentA:     a,
+					AgentB:     b,
+					TreeA:      treeA,
+					TreeB:      treeB,
+					Status:     status,
+					Collisions: collisions,
+					CheckedAt:  checkedAt,
+				},
+			})
+		}
+
+		var nextPeers []peerSnapshot
+		queued := make(map[string]struct{})
+
+		m.mu.Lock()
+		if m.baseTree != baseTree {
+			m.mu.Unlock()
+			break
+		}
+		curSelf, selfOK := m.drafts[agentID]
+		if !selfOK || curSelf.seq != mySeq {
+			m.mu.Unlock()
+			break
+		}
+
+		for _, item := range computed {
+			curOther, otherOK := m.drafts[item.otherID]
+			if !otherOK {
+				delete(finalByPair, item.key)
+				continue
+			}
+
+			// Commit monotonically by per-cell (seqA, seqB) so concurrent
+			// leapfrog updates never drop cells and never regress newer state.
+			existing, hasExisting := m.cells[item.key]
+			if !hasExisting || (item.seqA >= existing.seqA && item.seqB >= existing.seqB) {
+				m.cells[item.key] = matrixCellEntry{
+					cell: cloneMatrixCell(item.cell),
+					seqA: item.seqA,
+					seqB: item.seqB,
+				}
+				m.updatedAt = item.cell.CheckedAt
+				clonedCols := make([]SpeculativeCollision, len(item.cell.Collisions))
+				for i, c := range item.cell.Collisions {
+					clonedCols[i] = cloneSpeculativeCollision(c)
+				}
+				finalByPair[item.key] = clonedCols
+			}
+
+			// If the peer advanced while we were merging, recompute against
+			// its latest draft so the cell converges instead of staying stale.
+			if curOther.seq != item.otherSeq {
+				if _, seen := queued[item.otherID]; !seen {
+					queued[item.otherID] = struct{}{}
+					nextPeers = append(nextPeers, peerSnapshot{
+						agentID:  item.otherID,
+						treeHash: curOther.treeHash,
+						seq:      curOther.seq,
+					})
+				}
+			}
+		}
+
+		// Also catch any peer that joined mid-merge while agentID stayed at mySeq.
+		for otherID, entry := range m.drafts {
+			if otherID == agentID {
+				continue
+			}
+			a, b := canonicalPair(agentID, otherID)
+			key := pairKey{agentA: a, agentB: b}
+			existing, hasExisting := m.cells[key]
+			wantSeqA, wantSeqB := mySeq, entry.seq
+			if a != agentID {
+				wantSeqA, wantSeqB = entry.seq, mySeq
+			}
+			if !hasExisting || existing.seqA < wantSeqA || existing.seqB < wantSeqB {
+				if _, seen := queued[otherID]; !seen {
+					queued[otherID] = struct{}{}
+					nextPeers = append(nextPeers, peerSnapshot{
+						agentID:  otherID,
+						treeHash: entry.treeHash,
+						seq:      entry.seq,
+					})
+				}
+			}
+		}
+		m.mu.Unlock()
+
+		peers = nextPeers
 	}
 
 	var emitted []SpeculativeCollision
-	m.mu.Lock()
-	for _, item := range computed {
-		if m.baseTree != baseTree {
-			continue
-		}
-		curSelf, selfOK := m.drafts[agentID]
-		curOther, otherOK := m.drafts[item.otherID]
-		if !selfOK || !otherOK || curSelf.seq != mySeq || curOther.seq != item.otherSeq {
-			continue
-		}
-		m.cells[item.key] = cloneMatrixCell(item.cell)
-		m.updatedAt = item.cell.CheckedAt
-		for _, c := range item.cell.Collisions {
-			emitted = append(emitted, cloneSpeculativeCollision(c))
-		}
+	for _, cols := range finalByPair {
+		emitted = append(emitted, cols...)
 	}
-	m.mu.Unlock()
-
 	sortCollisions(emitted)
 	if onCollision != nil {
 		for _, c := range emitted {
@@ -333,8 +420,8 @@ func (m *SpeculativeMergeMatrix) Snapshot() MatrixSnapshot {
 
 	cells := make([]MatrixCell, 0, len(m.cells))
 	var collisions []SpeculativeCollision
-	for _, cell := range m.cells {
-		cloned := cloneMatrixCell(cell)
+	for _, entry := range m.cells {
+		cloned := cloneMatrixCell(entry.cell)
 		cells = append(cells, cloned)
 		for _, c := range cloned.Collisions {
 			collisions = append(collisions, cloneSpeculativeCollision(c))
