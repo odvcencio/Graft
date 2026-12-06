@@ -276,3 +276,165 @@ func StartServer() {
 		t.Errorf("expected consumer-agent in affected agents, got %v", impact.AgentsAffected)
 	}
 }
+
+func TestAnalyzeImpact_MultiLanguageWithoutGoMod(t *testing.T) {
+	root := t.TempDir()
+
+	// TypeScript provider repo (NO go.mod!)
+	providerRepo := newTestRepoWithCommit(t, map[string]string{
+		"src/format.ts": `export function formatInvoiceCode(id: string): string {
+  return "INV-" + id;
+}
+
+function internalOnly(): string {
+  return "private";
+}
+`,
+	})
+
+	// TypeScript consumer workspace (NO go.mod!)
+	tsConsumerDir := filepath.Join(root, "ts-consumer")
+	if err := os.MkdirAll(filepath.Join(tsConsumerDir, "src"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tsConsumerDir, "src", "render.ts"), []byte(`import { formatInvoiceCode } from "@acme/provider/format";
+
+export function renderOrderBadge(orderId: string): string {
+  return formatInvoiceCode(orderId);
+}
+`), 0o644); err != nil {
+		t.Fatalf("WriteFile render.ts: %v", err)
+	}
+
+	c := New(providerRepo, DefaultConfig)
+
+	// Claim the downstream TypeScript caller entity to verify agent impact correlation works across languages.
+	agentID, err := c.RegisterAgent(AgentInfo{
+		Name:      "frontend-agent",
+		Workspace: "ts-consumer",
+		Host:      "test",
+	})
+	if err != nil {
+		t.Fatalf("RegisterAgent: %v", err)
+	}
+	if err := c.AcquireClaim(agentID, ClaimRequest{
+		EntityKey: "func:renderOrderBadge",
+		File:      "src/render.ts",
+		Mode:      ClaimEditing,
+	}); err != nil {
+		t.Fatalf("AcquireClaim: %v", err)
+	}
+
+	workspaces := map[string]string{
+		"ts-provider": providerRepo.RootDir,
+		"ts-consumer": tsConsumerDir,
+	}
+
+	changes := []EntityChange{
+		{
+			Key:    "func:formatInvoiceCode",
+			File:   "src/format.ts",
+			Change: "signature_changed",
+		},
+	}
+
+	report, err := c.AnalyzeImpact(changes, workspaces)
+	if err != nil {
+		t.Fatalf("AnalyzeImpact (TypeScript, no go.mod): %v", err)
+	}
+
+	impact, ok := report.Workspaces["ts-consumer"]
+	if !ok {
+		t.Fatalf("expected ts-consumer workspace to be impacted, got %+v", report.Workspaces)
+	}
+	if len(impact.Callers) != 1 || impact.Callers[0] != "src/render.ts:renderOrderBadge:4" {
+		t.Fatalf("ts-consumer callers = %v, want [src/render.ts:renderOrderBadge:4]", impact.Callers)
+	}
+	if len(impact.AgentsAffected) != 1 || impact.AgentsAffected[0] != "frontend-agent" {
+		t.Fatalf("ts-consumer affected agents = %v, want [frontend-agent]", impact.AgentsAffected)
+	}
+}
+
+func TestAnalyzeImpact_MixedGoAndPythonDeduplicated(t *testing.T) {
+	root := t.TempDir()
+
+	// Provider repo has both Go (with go.mod) and Python exports.
+	providerRepo := newTestRepoWithCommit(t, map[string]string{
+		"go.mod": `module github.com/acme/shared
+go 1.25
+`,
+		"pkg/auth/auth.go": `package auth
+
+func VerifySession(tok string) bool {
+	return tok != ""
+}
+`,
+		"py/auth.py": `def verify_token_v2(tok):
+    return len(tok) > 0
+`,
+	})
+
+	// Go consumer with go.mod (found by BOTH Go go.mod pass AND FederatedGraph pass -> must deduplicate!)
+	goConsumerDir := filepath.Join(root, "go-consumer")
+	if err := os.MkdirAll(goConsumerDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll goConsumer: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(goConsumerDir, "go.mod"), []byte(`module github.com/acme/go-consumer
+go 1.25
+require github.com/acme/shared v1.0.0
+`), 0o644); err != nil {
+		t.Fatalf("WriteFile go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(goConsumerDir, "main.go"), []byte(`package main
+
+import "github.com/acme/shared/pkg/auth"
+
+func CheckAuth() bool {
+	return auth.VerifySession("abc")
+}
+`), 0o644); err != nil {
+		t.Fatalf("WriteFile main.go: %v", err)
+	}
+
+	// Python consumer WITHOUT go.mod
+	pyConsumerDir := filepath.Join(root, "py-consumer")
+	if err := os.MkdirAll(pyConsumerDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll pyConsumer: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(pyConsumerDir, "service.py"), []byte(`from py.auth import verify_token_v2
+
+def authorize(tok):
+    return verify_token_v2(tok)
+`), 0o644); err != nil {
+		t.Fatalf("WriteFile service.py: %v", err)
+	}
+
+	c := New(providerRepo, DefaultConfig)
+	report, err := c.AnalyzeImpact([]EntityChange{
+		{Key: "func:VerifySession", File: "pkg/auth/auth.go", Change: "signature_changed"},
+		{Key: "func:verify_token_v2", File: "py/auth.py", Change: "signature_changed"},
+	}, map[string]string{
+		"shared":      providerRepo.RootDir,
+		"go-consumer": goConsumerDir,
+		"py-consumer": pyConsumerDir,
+	})
+	if err != nil {
+		t.Fatalf("AnalyzeImpact mixed: %v", err)
+	}
+
+	goImp, ok := report.Workspaces["go-consumer"]
+	if !ok {
+		t.Fatalf("expected go-consumer impact, got %+v", report.Workspaces)
+	}
+	if len(goImp.Callers) != 1 || goImp.Callers[0] != "main.go:CheckAuth:6" {
+		t.Fatalf("go-consumer callers = %v, want deduplicated [main.go:CheckAuth:6]", goImp.Callers)
+	}
+
+	pyImp, ok := report.Workspaces["py-consumer"]
+	if !ok {
+		t.Fatalf("expected py-consumer impact, got %+v", report.Workspaces)
+	}
+	if len(pyImp.Callers) != 1 || pyImp.Callers[0] != "service.py:authorize:4" {
+		t.Fatalf("py-consumer callers = %v, want [service.py:authorize:4]", pyImp.Callers)
+	}
+}

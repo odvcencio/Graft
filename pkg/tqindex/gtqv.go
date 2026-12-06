@@ -65,12 +65,13 @@ type SearchHit struct {
 // Index manages persisted TurboQuant chunk vectors in GTQV format alongside
 // lazy-built Matryoshka and AVX2/NEON FastScan in-memory corpora.
 type Index struct {
-	mu      sync.RWMutex
-	path    string
-	codec   *Codec
-	records map[object.Hash]*Record
-	pending map[object.Hash]*Record
-	dirty   bool
+	mu          sync.RWMutex
+	path        string
+	codec       *Codec
+	records     map[object.Hash]*Record
+	pending     map[object.Hash]*Record
+	sidecarOnly map[object.Hash]bool
+	dirty       bool
 
 	// Lazily rebuilt columnar search structures.
 	corpusBuilt bool
@@ -203,6 +204,7 @@ func (idx *Index) UpsertChunk(ctx context.Context, in ChunkInput, emb Embedder) 
 	var parentVec []float32
 	var parentTier uint8
 	hasParent := false
+	parentIsSidecar := false
 	if in.ParentChunkHash != "" {
 		if pRec, ok := idx.records[in.ParentChunkHash]; ok {
 			if pv, err := idx.reconstructLocked(in.ParentChunkHash, 0); err == nil && len(pv) == idx.codec.Dim() {
@@ -210,6 +212,7 @@ func (idx *Index) UpsertChunk(ctx context.Context, in ChunkInput, emb Embedder) 
 				copy(parentVec, pv)
 				parentTier = pRec.Tier
 				hasParent = true
+				parentIsSidecar = idx.sidecarOnly[in.ParentChunkHash]
 			}
 		}
 	}
@@ -225,11 +228,16 @@ func (idx *Index) UpsertChunk(ctx context.Context, in ChunkInput, emb Embedder) 
 	}
 
 	var rec *Record
-	// Only encode Delta-TQ residuals when parent and child share the same vector space (tier).
-	if hasParent && parentTier == actualTier {
+	// Only encode Delta-TQ residuals when parent and child share the same vector
+	// space (tier) AND the parent lives in the mutable primary index so that
+	// vectors.gtqv remains self-contained without duplicating sidecar records.
+	if hasParent && parentTier == actualTier && !parentIsSidecar {
 		rec, err = codec.EncodeLineage(in, actualTier, parentVec, vec)
 	} else {
 		rec, err = codec.EncodeKeyframe(in, actualTier, vec)
+		if err == nil && hasParent && parentTier == actualTier && parentIsSidecar {
+			rec.SemanticDrift, rec.CosineSim = ComputeDrift(parentVec, vec)
+		}
 	}
 	if err != nil {
 		return nil, false, err
@@ -248,6 +256,7 @@ func (idx *Index) UpsertChunk(ctx context.Context, in ChunkInput, emb Embedder) 
 	}
 	stored := cloneRecord(rec)
 	idx.records[stored.ChunkHash] = stored
+	delete(idx.sidecarOnly, stored.ChunkHash)
 	if idx.pending == nil {
 		idx.pending = make(map[object.Hash]*Record)
 	}
@@ -283,10 +292,12 @@ func (idx *Index) promoteDependentDeltasLocked(parentHash object.Hash) {
 		kf.SemanticDrift = child.SemanticDrift
 		kf.CosineSim = child.CosineSim
 		idx.records[h] = kf
-		if idx.pending == nil {
-			idx.pending = make(map[object.Hash]*Record)
+		if !idx.sidecarOnly[h] {
+			if idx.pending == nil {
+				idx.pending = make(map[object.Hash]*Record)
+			}
+			idx.pending[h] = cloneRecord(kf)
 		}
-		idx.pending[h] = cloneRecord(kf)
 	}
 }
 
@@ -298,6 +309,7 @@ func (idx *Index) UpsertRecord(rec *Record) {
 	idx.mu.Lock()
 	cp := cloneRecord(rec)
 	idx.records[cp.ChunkHash] = cp
+	delete(idx.sidecarOnly, cp.ChunkHash)
 	if idx.pending == nil {
 		idx.pending = make(map[object.Hash]*Record)
 	}
@@ -353,15 +365,22 @@ func (idx *Index) Save() error {
 	}()
 
 	// Merge any records written on disk by concurrent processes since Open.
+	// Read-only sidecar records (tracked in idx.sidecarOnly) are intentionally
+	// excluded so Save() never bloats vectors.gtqv with already-packed sidecars.
 	merged := make(map[object.Hash]*Record, len(idx.records))
+	diskByHash := make(map[object.Hash]*Record)
 	if onDisk, readErr := os.ReadFile(idx.path); readErr == nil {
-		if diskCodec, diskRecs, parseErr := UnmarshalGTQV(onDisk); parseErr == nil && diskCodec.Seed == idx.codec.Seed && diskCodec.Dim() == idx.codec.Dim() {
+		if diskCodec, diskRecs, parseErr := UnmarshalGTQV(onDisk); parseErr == nil && codecsCompatible(idx.codec, diskCodec) {
 			for _, r := range diskRecs {
+				diskByHash[r.ChunkHash] = r
 				merged[r.ChunkHash] = r
 			}
 		}
 	}
 	for h, r := range idx.records {
+		if idx.sidecarOnly[h] {
+			continue
+		}
 		if existing, ok := merged[h]; !ok || r.Tier >= existing.Tier {
 			merged[h] = cloneRecord(r)
 		}
@@ -370,6 +389,50 @@ func (idx *Index) Save() error {
 		if existing, ok := merged[h]; !ok || r.Tier >= existing.Tier {
 			merged[h] = cloneRecord(r)
 		}
+	}
+
+	// Reconstruct deltas that lost their same-tier parent using the original
+	// lineage, before writing the merged primary file.
+	for h, r := range merged {
+		if !r.IsDelta {
+			continue
+		}
+		if parent := merged[r.ParentChunkHash]; parent != nil && parent.Tier == r.Tier {
+			continue
+		}
+		var kf *Record
+		var err error
+		if diskByHash[h] != r {
+			kf, err = promoteDeltaFromMap(idx.codec, idx.records, r)
+		}
+		if kf == nil {
+			kf, err = promoteDeltaFromMap(idx.codec, diskByHash, r)
+		}
+		if err != nil {
+			return fmt.Errorf("tqindex: save delta %s: %w", h, err)
+		}
+		merged[h] = kf
+	}
+
+	// Keep read-only sidecar records searchable after installing merged primary
+	// records. A newly merged primary parent can also change a sidecar's lineage.
+	nextRecords := make(map[object.Hash]*Record, len(merged)+len(idx.sidecarOnly))
+	for h, r := range merged {
+		nextRecords[h] = r
+	}
+	for h := range idx.sidecarOnly {
+		r := idx.records[h]
+		if r == nil || merged[h] != nil {
+			continue
+		}
+		if parent := merged[r.ParentChunkHash]; r.IsDelta && parent != nil && parent.Tier != r.Tier {
+			kf, err := promoteDeltaFromMap(idx.codec, idx.records, r)
+			if err != nil {
+				return fmt.Errorf("tqindex: retain sidecar delta %s: %w", h, err)
+			}
+			r = kf
+		}
+		nextRecords[h] = r
 	}
 
 	recs := make([]*Record, 0, len(merged))
@@ -409,7 +472,12 @@ func (idx *Index) Save() error {
 		_ = dirF.Close()
 	}
 
-	idx.records = merged
+	for h := range idx.sidecarOnly {
+		if merged[h] != nil || nextRecords[h] == nil {
+			delete(idx.sidecarOnly, h)
+		}
+	}
+	idx.records = nextRecords
 	idx.pending = nil
 	idx.dirty = false
 	idx.corpusBuilt = false
@@ -950,7 +1018,7 @@ func UnmarshalGTQV(raw []byte) (*Codec, []*Record, error) {
 		return nil, nil, fmt.Errorf("gtqv: %d unexpected trailing bytes", len(body)-off)
 	}
 
-	// Validate delta parent existence and acyclicity (depth <= 64).
+	// Validate delta parent existence, matching tiers, and acyclicity (depth <= 64).
 	for _, r := range recs {
 		if !r.IsDelta {
 			continue
@@ -963,6 +1031,9 @@ func UnmarshalGTQV(raw []byte) (*Codec, []*Record, error) {
 			parent, ok := byHash[cur.ParentChunkHash]
 			if !ok {
 				return nil, nil, fmt.Errorf("gtqv: delta record %s references missing parent %s", cur.ChunkHash, cur.ParentChunkHash)
+			}
+			if parent.Tier != cur.Tier {
+				return nil, nil, fmt.Errorf("gtqv: delta record %s tier %d differs from parent %s tier %d", cur.ChunkHash, cur.Tier, parent.ChunkHash, parent.Tier)
 			}
 			cur = parent
 		}

@@ -24,9 +24,21 @@ func (r *Repo) VectorsIndexPath() string {
 	return filepath.Join(base, "objects", vectorsIndexFileName)
 }
 
-// OpenVectorIndex opens (or initializes in memory) the repository's GTQV index.
+// VectorPackDir returns the path to the repository's pack directory where
+// packfile .gtqv vector sidecars are stored.
+func (r *Repo) VectorPackDir() string {
+	base := r.CommonDir
+	if base == "" {
+		base = r.GraftDir
+	}
+	return filepath.Join(base, "objects", "pack")
+}
+
+// OpenVectorIndex opens (or initializes in memory) the repository's GTQV index
+// merged with any read-only packfile .gtqv sidecars in .graft/objects/pack/.
+// Subsequent Save() calls write only mutable primary vectors.gtqv records.
 func (r *Repo) OpenVectorIndex() (*tqindex.Index, error) {
-	return tqindex.Open(r.VectorsIndexPath())
+	return tqindex.OpenWithSidecars(r.VectorsIndexPath(), r.VectorPackDir())
 }
 
 // IndexTreeVectors incrementally embeds declaration chunks in treeHash into
@@ -708,11 +720,7 @@ func (r *Repo) writePackVectorSidecar(packFile string) error {
 	if err != nil || idx.Len() == 0 {
 		return err
 	}
-	base := r.CommonDir
-	if base == "" {
-		base = r.GraftDir
-	}
-	packDir := filepath.Join(base, "objects", "pack")
+	packDir := r.VectorPackDir()
 	idxPath := filepath.Join(packDir, strings.TrimSuffix(packFile, ".pack")+".idx")
 
 	var raw []byte
@@ -783,23 +791,14 @@ func (r *Repo) vectorIndexDiagnostics() []RepositoryDiagnostic {
 			Repair:   "remove .graft/objects/vectors.gtqv and re-run graft grep --semantic to rebuild",
 		})
 	}
-	base := r.CommonDir
-	if base == "" {
-		base = r.GraftDir
-	}
-	packDir := filepath.Join(base, "objects", "pack")
-	if entries, err := os.ReadDir(packDir); err == nil {
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".gtqv") || strings.HasPrefix(e.Name(), ".") {
-				continue
-			}
-			p := filepath.Join(packDir, e.Name())
-			if _, vErr := tqindex.VerifyFile(p); vErr != nil {
+	if statuses, err := tqindex.VerifySidecars(r.VectorPackDir()); err == nil {
+		for _, st := range statuses {
+			if !st.OK {
 				out = append(out, RepositoryDiagnostic{
 					Severity: DiagnosticError,
 					Code:     "pack_vector_sidecar_corrupt",
-					Message:  fmt.Sprintf("GTQV pack sidecar %s invalid: %v", e.Name(), vErr),
-					Path:     p,
+					Message:  fmt.Sprintf("GTQV pack sidecar %s invalid: %s", st.Name, st.Error),
+					Path:     st.Path,
 					Repair:   "remove the corrupt .gtqv sidecar and re-run graft gc",
 				})
 			}
