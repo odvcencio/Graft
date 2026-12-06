@@ -1,9 +1,14 @@
 package coord
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/odvcencio/graft/pkg/entity"
 )
 
 func TestAcquireAndListClaims(t *testing.T) {
@@ -401,5 +406,247 @@ func TestAcquireClaimConcurrentRace(t *testing.T) {
 	}
 	if len(claims) != 1 {
 		t.Fatalf("expected exactly 1 claim in final state, got %d", len(claims))
+	}
+}
+
+func TestBodyEdit_ConcurrentMutuallyCallingFunctionsAndInvariance(t *testing.T) {
+	c := newTestCoordinator(t)
+
+	// Write mutually calling functions into the repo working tree so pkg/codegraph sees real call edges.
+	alphaSrc := "package mutual\n\nfunc Alpha(n int) int {\n\tif n <= 0 {\n\t\treturn 0\n\t}\n\treturn Beta(n - 1)\n}\n"
+	betaSrc := "package mutual\n\nfunc Beta(n int) int {\n\tif n <= 0 {\n\t\treturn 1\n\t}\n\treturn Alpha(n - 1)\n}\n"
+	if err := os.WriteFile(filepath.Join(c.Repo.RootDir, "alpha.go"), []byte(alphaSrc), 0o644); err != nil {
+		t.Fatalf("write alpha.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(c.Repo.RootDir, "beta.go"), []byte(betaSrc), 0o644); err != nil {
+		t.Fatalf("write beta.go: %v", err)
+	}
+
+	id1, err := c.RegisterAgent(AgentInfo{Name: "agent-alpha", Workspace: "graft", Host: "test"})
+	if err != nil {
+		t.Fatalf("RegisterAgent 1: %v", err)
+	}
+	id2, err := c.RegisterAgent(AgentInfo{Name: "agent-beta", Workspace: "graft", Host: "test"})
+	if err != nil {
+		t.Fatalf("RegisterAgent 2: %v", err)
+	}
+
+	sigAlpha := entity.ComputeSignatureHash("func Alpha(n int) int")
+	sigBeta := entity.ComputeSignatureHash("func Beta(n int) int")
+
+	reqAlpha := ClaimRequest{
+		EntityKey:             "decl:function_declaration::Alpha:0",
+		File:                  "alpha.go",
+		Mode:                  ClaimBodyEdit,
+		ExpectedSignatureHash: sigAlpha,
+	}
+	reqBeta := ClaimRequest{
+		EntityKey:             "decl:function_declaration::Beta:0",
+		File:                  "beta.go",
+		Mode:                  ClaimBodyEdit,
+		ExpectedSignatureHash: sigBeta,
+	}
+
+	var (
+		wg         sync.WaitGroup
+		rep1, rep2 *ClaimAcquireReport
+		err1, err2 error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		rep1, err1 = c.AcquireClaimWithReport(id1, reqAlpha)
+	}()
+	go func() {
+		defer wg.Done()
+		rep2, err2 = c.AcquireClaimWithReport(id2, reqBeta)
+	}()
+	wg.Wait()
+
+	if err1 != nil {
+		t.Fatalf("AcquireClaimWithReport Alpha failed: %v", err1)
+	}
+	if err2 != nil {
+		t.Fatalf("AcquireClaimWithReport Beta failed: %v", err2)
+	}
+	if rep1.Claim == nil || rep2.Claim == nil {
+		t.Fatalf("expected non-nil claims: rep1=%+v rep2=%+v", rep1, rep2)
+	}
+	if !rep1.Claim.SignatureInvariant || !rep2.Claim.SignatureInvariant {
+		t.Fatalf("expected SignatureInvariant=true for body_edit leases: %+v %+v", rep1.Claim, rep2.Claim)
+	}
+	if len(rep1.AffectedCallerClaims) != 0 || len(rep2.AffectedCallerClaims) != 0 {
+		t.Fatalf("body_edit leases should not flag caller impacts: rep1=%+v rep2=%+v", rep1.AffectedCallerClaims, rep2.AffectedCallerClaims)
+	}
+
+	// Same-entity contention on a body_edit lease must still block another agent.
+	if err := c.AcquireClaim(id2, ClaimRequest{
+		EntityKey: reqAlpha.EntityKey,
+		File:      reqAlpha.File,
+		Mode:      ClaimBodyEdit,
+	}); err == nil {
+		t.Fatal("expected ClaimConflictError when acquiring body_edit on same entity held by another agent")
+	} else if _, ok := err.(*ClaimConflictError); !ok {
+		t.Fatalf("expected *ClaimConflictError, got %T: %v", err, err)
+	}
+
+	// ValidateBodyEditInvariance passes when signature hash is unchanged.
+	if err := ValidateBodyEditInvariance(rep1.Claim, sigAlpha); err != nil {
+		t.Fatalf("ValidateBodyEditInvariance unchanged signature: %v", err)
+	}
+
+	// ValidateBodyEditInvariance flags illegal contract mutation.
+	mutatedSig := entity.ComputeSignatureHash("func Alpha(n int, extra string) (int, error)")
+	err = ValidateBodyEditInvariance(rep1.Claim, mutatedSig)
+	if err == nil {
+		t.Fatal("expected ValidateBodyEditInvariance error on signature mutation")
+	}
+	if !errors.Is(err, ErrSignatureInvarianceViolation) {
+		t.Fatalf("expected ErrSignatureInvarianceViolation, got: %v", err)
+	}
+
+	// Missing current signature hash on a pinned body_edit lease is also flagged.
+	if err := ValidateBodyEditInvariance(rep1.Claim, ""); !errors.Is(err, ErrSignatureInvarianceViolation) {
+		t.Fatalf("expected ErrSignatureInvarianceViolation on empty current hash, got: %v", err)
+	}
+
+	// SignatureEdit and legacy Editing leases are allowed to mutate signatures.
+	sigEditClaim := &ClaimInfo{
+		EntityKey:             reqAlpha.EntityKey,
+		File:                  reqAlpha.File,
+		Mode:                  ClaimSignatureEdit,
+		ExpectedSignatureHash: sigAlpha,
+	}
+	if err := ValidateBodyEditInvariance(sigEditClaim, mutatedSig); err != nil {
+		t.Fatalf("signature_edit lease should not fail body_edit invariance check: %v", err)
+	}
+}
+
+func TestSignatureEdit_DetectsActiveCallerBodyEditClaims(t *testing.T) {
+	c := newTestCoordinator(t)
+
+	// Build a real multi-file call graph in c.Repo.RootDir:
+	// HandleLogin (api/handler.go) -> FormatToken (util/helper.go)
+	// AuditLogin  (api/audit.go)   -> FormatToken (util/helper.go)
+	// Unrelated   (other/u.go)     -> no call to FormatToken
+	if err := os.MkdirAll(filepath.Join(c.Repo.RootDir, "util"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(c.Repo.RootDir, "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(c.Repo.RootDir, "other"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mustWriteFile(t, filepath.Join(c.Repo.RootDir, "util", "helper.go"),
+		"package util\n\nfunc FormatToken(raw string) string {\n\treturn raw\n}\n")
+	mustWriteFile(t, filepath.Join(c.Repo.RootDir, "api", "handler.go"),
+		"package api\n\nimport \"example.com/app/util\"\n\nfunc HandleLogin(raw string) string {\n\treturn util.FormatToken(raw)\n}\n")
+	mustWriteFile(t, filepath.Join(c.Repo.RootDir, "api", "audit.go"),
+		"package api\n\nimport \"example.com/app/util\"\n\nfunc AuditLogin(raw string) string {\n\treturn util.FormatToken(raw)\n}\n")
+	mustWriteFile(t, filepath.Join(c.Repo.RootDir, "other", "u.go"),
+		"package other\n\nfunc Unrelated() int {\n\treturn 42\n}\n")
+
+	id1, _ := c.RegisterAgent(AgentInfo{Name: "caller-body-agent", Workspace: "graft", Host: "test"})
+	id2, _ := c.RegisterAgent(AgentInfo{Name: "caller-edit-agent", Workspace: "graft", Host: "test"})
+	id3, _ := c.RegisterAgent(AgentInfo{Name: "unrelated-agent", Workspace: "graft", Host: "test"})
+	id4, _ := c.RegisterAgent(AgentInfo{Name: "sig-editor", Workspace: "graft", Host: "test"})
+
+	// Active body_edit and editing claims on callers + one unrelated entity.
+	if err := c.AcquireClaim(id1, ClaimRequest{
+		EntityKey: "decl:function_declaration::HandleLogin:0",
+		File:      "api/handler.go",
+		Mode:      ClaimBodyEdit,
+	}); err != nil {
+		t.Fatalf("AcquireClaim HandleLogin: %v", err)
+	}
+	if err := c.AcquireClaim(id2, ClaimRequest{
+		EntityKey: "decl:function_declaration::AuditLogin:0",
+		File:      "api/audit.go",
+		Mode:      ClaimEditing,
+	}); err != nil {
+		t.Fatalf("AcquireClaim AuditLogin: %v", err)
+	}
+	if err := c.AcquireClaim(id3, ClaimRequest{
+		EntityKey: "decl:function_declaration::Unrelated:0",
+		File:      "other/u.go",
+		Mode:      ClaimBodyEdit,
+	}); err != nil {
+		t.Fatalf("AcquireClaim Unrelated: %v", err)
+	}
+
+	// Agent 4 acquires a signature_edit lease on FormatToken.
+	rep, err := c.AcquireClaimWithReport(id4, ClaimRequest{
+		EntityKey: "decl:function_declaration::FormatToken:0",
+		File:      "util/helper.go",
+		Mode:      ClaimSignatureEdit,
+	})
+	if err != nil {
+		t.Fatalf("AcquireClaimWithReport FormatToken: %v", err)
+	}
+	if rep.Claim == nil || rep.Claim.Mode != ClaimSignatureEdit {
+		t.Fatalf("expected persisted signature_edit claim, got %+v", rep.Claim)
+	}
+	if len(rep.AffectedCallerClaims) != 2 {
+		t.Fatalf("expected 2 affected caller claims, got %d: %+v", len(rep.AffectedCallerClaims), rep.AffectedCallerClaims)
+	}
+
+	byAgent := map[string]CallerLeaseImpact{}
+	for _, imp := range rep.AffectedCallerClaims {
+		byAgent[imp.AgentID] = imp
+	}
+	if imp, ok := byAgent[id1]; !ok || imp.ClaimMode != ClaimBodyEdit || imp.CallerFile != "api/handler.go" {
+		t.Fatalf("missing/invalid HandleLogin body_edit caller impact: %+v", byAgent)
+	}
+	if imp, ok := byAgent[id2]; !ok || imp.ClaimMode != ClaimEditing || imp.CallerFile != "api/audit.go" {
+		t.Fatalf("missing/invalid AuditLogin editing caller impact: %+v", byAgent)
+	}
+	if _, ok := byAgent[id3]; ok {
+		t.Fatalf("unrelated agent should not appear in AffectedCallerClaims: %+v", byAgent)
+	}
+}
+
+func TestSignatureEdit_UsesPersistedRefIndex(t *testing.T) {
+	c := newTestCoordinator(t)
+
+	// Persist a RefIndex without needing source files on disk.
+	if err := c.SaveRefIndex(&RefIndex{
+		ByCallee: map[string][]RefSite{
+			"ComputeScore": {
+				{FromEntity: "decl:function_declaration::RankCandidates:0", File: "pkg/rank/rank.go", Line: 42},
+			},
+		},
+		ByEntity: map[string][]string{
+			"decl:function_declaration::RankCandidates:0": {"ComputeScore"},
+		},
+	}); err != nil {
+		t.Fatalf("SaveRefIndex: %v", err)
+	}
+
+	idCaller, _ := c.RegisterAgent(AgentInfo{Name: "ranker", Workspace: "graft", Host: "test"})
+	idSig, _ := c.RegisterAgent(AgentInfo{Name: "scorer", Workspace: "graft", Host: "test"})
+
+	if err := c.AcquireClaim(idCaller, ClaimRequest{
+		EntityKey: "decl:function_declaration::RankCandidates:0",
+		File:      "pkg/rank/rank.go",
+		Mode:      ClaimBodyEdit,
+	}); err != nil {
+		t.Fatalf("AcquireClaim caller: %v", err)
+	}
+
+	rep, err := c.AcquireClaimWithReport(idSig, ClaimRequest{
+		EntityKey: "decl:function_declaration::ComputeScore:0",
+		File:      "pkg/score/score.go",
+		Mode:      ClaimSignatureEdit,
+	})
+	if err != nil {
+		t.Fatalf("AcquireClaimWithReport signature_edit: %v", err)
+	}
+	if len(rep.AffectedCallerClaims) != 1 {
+		t.Fatalf("expected 1 affected caller claim from persisted RefIndex, got %+v", rep.AffectedCallerClaims)
+	}
+	if rep.AffectedCallerClaims[0].CallerLine != 42 || rep.AffectedCallerClaims[0].AgentName != "ranker" {
+		t.Fatalf("unexpected caller impact: %+v", rep.AffectedCallerClaims[0])
 	}
 }

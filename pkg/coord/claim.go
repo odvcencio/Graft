@@ -4,32 +4,118 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
+	"github.com/odvcencio/graft/pkg/codegraph"
 	graftrepo "github.com/odvcencio/graft/pkg/repo"
 )
 
+// ClaimMode identifies the exclusivity semantics of an entity claim lease.
+// Aliased to string so existing callers remain 100% source-compatible.
+type ClaimMode = string
+
 const (
-	ClaimEditing  = "editing"
-	ClaimWatching = "watching"
+	ClaimEditing       ClaimMode = "editing"
+	ClaimWatching      ClaimMode = "watching"
+	ClaimBodyEdit      ClaimMode = "body_edit"
+	ClaimSignatureEdit ClaimMode = "signature_edit"
 )
+
+// ErrSignatureInvarianceViolation is returned when a body_edit lease holder
+// mutates the target entity's contract signature.
+var ErrSignatureInvarianceViolation = errors.New("body_edit signature invariance violation")
 
 // ClaimInfo is the persisted claim data.
 type ClaimInfo struct {
-	EntityKey     string    `json:"entity_key"`
-	EntityKeyHash string    `json:"entity_key_hash"`
-	File          string    `json:"file"`
-	Agent         string    `json:"agent"`
-	AgentName     string    `json:"agent_name"`
-	Mode          string    `json:"mode"`
-	ClaimedAt     time.Time `json:"claimed_at"`
+	EntityKey             string    `json:"entity_key"`
+	EntityKeyHash         string    `json:"entity_key_hash"`
+	File                  string    `json:"file"`
+	Agent                 string    `json:"agent"`
+	AgentName             string    `json:"agent_name"`
+	Mode                  ClaimMode `json:"mode"`
+	ClaimedAt             time.Time `json:"claimed_at"`
+	Intent                string    `json:"intent,omitempty"`
+	IntentTQ              []byte    `json:"intent_tq,omitempty"`
+	ExpectedSignatureHash string    `json:"expected_signature_hash,omitempty"`
+	SignatureInvariant    bool      `json:"signature_invariant,omitempty"`
 }
 
 // ClaimRequest is the input for acquiring a claim.
 type ClaimRequest struct {
-	EntityKey string
-	File      string
-	Mode      string
+	EntityKey             string    `json:"entity_key"`
+	File                  string    `json:"file"`
+	Mode                  ClaimMode `json:"mode"`
+	Intent                string    `json:"intent,omitempty"`
+	IntentTQ              []byte    `json:"intent_tq,omitempty"`
+	ExpectedSignatureHash string    `json:"expected_signature_hash,omitempty"`
+	SignatureInvariant    bool      `json:"signature_invariant,omitempty"`
+}
+
+// CallerLeaseImpact describes an active edit/body_edit claim held by another
+// agent on a 1-hop caller/dependent of an entity targeted by a signature_edit lease.
+type CallerLeaseImpact struct {
+	CallerEntityKey string    `json:"caller_entity_key"`
+	CallerFile      string    `json:"caller_file"`
+	CallerLine      int       `json:"caller_line,omitempty"`
+	AgentID         string    `json:"agent_id"`
+	AgentName       string    `json:"agent_name"`
+	ClaimMode       ClaimMode `json:"claim_mode"`
+}
+
+// ClaimAcquireReport is returned by AcquireClaimWithReport with the persisted
+// claim, any TurboQuant semantic intent collisions with other agents, and any
+// 1-hop caller leases affected by a signature_edit lease.
+type ClaimAcquireReport struct {
+	Claim                *ClaimInfo          `json:"claim,omitempty"`
+	IntentCollisions     []IntentCollision   `json:"intent_collisions,omitempty"`
+	AffectedCallerClaims []CallerLeaseImpact `json:"affected_caller_claims,omitempty"`
+}
+
+func isWriteClaimMode(mode ClaimMode) bool {
+	switch mode {
+	case ClaimEditing, ClaimBodyEdit, ClaimSignatureEdit:
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeClaimRequest(req ClaimRequest) ClaimRequest {
+	if req.Mode == ClaimBodyEdit {
+		req.SignatureInvariant = true
+	}
+	if len(req.IntentTQ) == 0 && strings.TrimSpace(req.Intent) != "" {
+		if encoded, err := EncodeIntentTQ(req.Intent, req.File, req.EntityKey); err == nil {
+			req.IntentTQ = encoded
+		}
+	}
+	return req
+}
+
+// ValidateBodyEditInvariance verifies that a body_edit (or signature-invariant)
+// lease holder has not illegally mutated the entity's contract signature.
+func ValidateBodyEditInvariance(claim *ClaimInfo, currentSignatureHash string) error {
+	if claim == nil {
+		return nil
+	}
+	if claim.Mode != ClaimBodyEdit && !claim.SignatureInvariant {
+		return nil
+	}
+	if claim.ExpectedSignatureHash == "" {
+		return nil
+	}
+	if currentSignatureHash == "" {
+		return fmt.Errorf("%w: entity %s (%s) missing current signature hash (expected %s)",
+			ErrSignatureInvarianceViolation, claim.EntityKey, claim.File, claim.ExpectedSignatureHash)
+	}
+	if currentSignatureHash != claim.ExpectedSignatureHash {
+		return fmt.Errorf("%w: entity %s (%s) signature changed from %s to %s; acquire a %s lease instead",
+			ErrSignatureInvarianceViolation, claim.EntityKey, claim.File, claim.ExpectedSignatureHash, currentSignatureHash, ClaimSignatureEdit)
+	}
+	return nil
 }
 
 // ClaimConflictError is returned when a claim is held by another agent.
@@ -63,11 +149,23 @@ type ForceClaimResult struct {
 //
 // Watches are non-exclusive: multiple agents can watch the same entity.
 // Each watch is stored at refs/coord/watches/{entity-key-hash}/{agent-id}.
-// Editing claims are exclusive and stored at refs/coord/claims/{entity-key-hash}.
+// Exclusive claims (editing, body_edit, signature_edit) are stored at
+// refs/coord/claims/{entity-key-hash}.
 func (c *Coordinator) AcquireClaim(agentID string, req ClaimRequest) error {
+	_, err := c.AcquireClaimWithReport(agentID, req)
+	return err
+}
+
+// AcquireClaimWithReport attempts to claim an entity for the given agent and
+// returns a structured report including the persisted claim, any TurboQuant
+// semantic intent collisions with other agents, and any 1-hop caller claims
+// impacted by a signature_edit lease.
+func (c *Coordinator) AcquireClaimWithReport(agentID string, req ClaimRequest) (*ClaimAcquireReport, error) {
+	req = normalizeClaimRequest(req)
+
 	// Check if entity is protected (hard block regardless of conflict mode)
-	if req.Mode == ClaimEditing && c.IsEntityProtected(req.EntityKey) {
-		return fmt.Errorf("claim %q: %w", req.EntityKey, ErrEntityProtected)
+	if isWriteClaimMode(req.Mode) && c.IsEntityProtected(req.EntityKey) {
+		return nil, fmt.Errorf("claim %q: %w", req.EntityKey, ErrEntityProtected)
 	}
 
 	keyHash := EntityKeyHash(req.EntityKey)
@@ -75,47 +173,70 @@ func (c *Coordinator) AcquireClaim(agentID string, req ClaimRequest) error {
 	// Watches always go to the watches namespace (non-exclusive).
 	if req.Mode == ClaimWatching {
 		watchRef := refPath("watches", keyHash, agentID)
-		if err := c.writeClaimToRef(watchRef, agentID, req, keyHash); err != nil {
-			return err
+		info, err := c.writeClaimToRef(watchRef, agentID, req, keyHash)
+		if err != nil {
+			return nil, err
 		}
 		_ = c.PublishToFeed("claim_acquired", map[string]any{
 			"entity_key": req.EntityKey,
 			"file":       req.File,
 			"mode":       req.Mode,
 		})
-		return nil
+		return &ClaimAcquireReport{Claim: info}, nil
 	}
 
-	// Editing claims use the exclusive claims namespace.
+	// Exclusive claims (editing, body_edit, signature_edit) use the claims namespace.
 	ref := refPath("claims", keyHash)
 
-	// Check if already claimed
+	// Check if already claimed on this exact EntityKey.
 	existing, err := c.LoadClaim(req.EntityKey)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if existing != nil {
 
+	// Scan active claims when needed for TQ intent radar or signature_edit 1-hop caller impact.
+	// Note: body_edit leases intentionally do NOT inspect or block callers.
+	var (
+		intentCollisions []IntentCollision
+		affectedCallers  []CallerLeaseImpact
+		maxIntentScore   float32
+	)
+	if len(req.IntentTQ) > 0 || req.Mode == ClaimSignatureEdit {
+		if activeClaims, listErr := c.ListClaims(); listErr == nil {
+			if len(req.IntentTQ) > 0 {
+				if collisions, scanErr := ScanIntentCollisions(req.IntentTQ, agentID, activeClaims, DefaultIntentCollisionThreshold); scanErr == nil {
+					intentCollisions = collisions
+				}
+				maxIntentScore = maxIntentSimilarity(req.IntentTQ, agentID, activeClaims)
+			}
+			if req.Mode == ClaimSignatureEdit {
+				affectedCallers = c.findAffectedCallerClaims(agentID, req, activeClaims)
+			}
+		}
+	}
+
+	if existing != nil {
 		// Same agent reclaiming -- update
 		if existing.Agent == agentID {
-			if err := c.writeClaimToRef(ref, agentID, req, keyHash); err != nil {
-				return err
+			info, err := c.writeClaimToRef(ref, agentID, req, keyHash)
+			if err != nil {
+				return nil, err
 			}
-			_ = c.PublishToFeed("claim_acquired", map[string]any{
-				"entity_key": req.EntityKey,
-				"file":       req.File,
-				"mode":       req.Mode,
-			})
-			return nil
+			c.publishClaimAcquiredFeed(req, len(affectedCallers), len(intentCollisions))
+			return &ClaimAcquireReport{
+				Claim:                info,
+				IntentCollisions:     intentCollisions,
+				AffectedCallerClaims: affectedCallers,
+			}, nil
 		}
 
-		decision, err := c.EvaluateClaimDecision(agentID, req, existing)
+		decision, err := c.evaluateClaimDecisionWithSignals(agentID, req, existing, len(affectedCallers), float64(maxIntentScore))
 		if err != nil {
-			return fmt.Errorf("evaluate claim decision: %w", err)
+			return nil, fmt.Errorf("evaluate claim decision: %w", err)
 		}
 
-		// Conflict: existing editing claim held by another agent
-		return &ClaimConflictError{
+		// Conflict: existing exclusive claim held by another agent
+		return nil, &ClaimConflictError{
 			EntityKey: req.EntityKey,
 			HeldBy:    existing.AgentName,
 			HeldByID:  existing.Agent,
@@ -125,22 +246,43 @@ func (c *Coordinator) AcquireClaim(agentID string, req ClaimRequest) error {
 	}
 
 	// No existing claim -- create
-	if err := c.writeClaimToRef(ref, agentID, req, keyHash); err != nil {
-		return err
+	info, err := c.writeClaimToRef(ref, agentID, req, keyHash)
+	if err != nil {
+		return nil, err
 	}
-	_ = c.PublishToFeed("claim_acquired", map[string]any{
+	c.publishClaimAcquiredFeed(req, len(affectedCallers), len(intentCollisions))
+	return &ClaimAcquireReport{
+		Claim:                info,
+		IntentCollisions:     intentCollisions,
+		AffectedCallerClaims: affectedCallers,
+	}, nil
+}
+
+func (c *Coordinator) publishClaimAcquiredFeed(req ClaimRequest, callerImpactCount, intentCollisionCount int) {
+	detail := map[string]any{
 		"entity_key": req.EntityKey,
 		"file":       req.File,
 		"mode":       req.Mode,
-	})
-	return nil
+	}
+	if req.Intent != "" {
+		detail["intent"] = req.Intent
+	}
+	if callerImpactCount > 0 {
+		detail["caller_impact_count"] = callerImpactCount
+	}
+	if intentCollisionCount > 0 {
+		detail["intent_collision_count"] = intentCollisionCount
+	}
+	_ = c.PublishToFeed("claim_acquired", detail)
 }
 
 // ForceAcquireClaim atomically takes over an editing claim for the requesting
 // agent. Callers should only use this after policy has produced a soft-block
 // decision and the user has explicitly asked to override it.
 func (c *Coordinator) ForceAcquireClaim(agentID string, req ClaimRequest, expectedOwnerID string) (*ForceClaimResult, error) {
-	if req.Mode == ClaimEditing && c.IsEntityProtected(req.EntityKey) {
+	req = normalizeClaimRequest(req)
+
+	if isWriteClaimMode(req.Mode) && c.IsEntityProtected(req.EntityKey) {
 		return nil, fmt.Errorf("claim %q: %w", req.EntityKey, ErrEntityProtected)
 	}
 	if req.Mode == ClaimWatching {
@@ -151,7 +293,7 @@ func (c *Coordinator) ForceAcquireClaim(agentID string, req ClaimRequest, expect
 	ref := refPath("claims", keyHash)
 	oldHash, err := c.Repo.ResolveRef(ref)
 	if err != nil {
-		if err := c.writeClaimToRef(ref, agentID, req, keyHash); err != nil {
+		if _, err := c.writeClaimToRef(ref, agentID, req, keyHash); err != nil {
 			return nil, err
 		}
 		return &ForceClaimResult{}, nil
@@ -162,7 +304,7 @@ func (c *Coordinator) ForceAcquireClaim(agentID string, req ClaimRequest, expect
 		return nil, fmt.Errorf("read existing claim: %w", err)
 	}
 	if existing.Agent == agentID {
-		if err := c.writeClaimToRef(ref, agentID, req, keyHash); err != nil {
+		if _, err := c.writeClaimToRef(ref, agentID, req, keyHash); err != nil {
 			return nil, err
 		}
 		return &ForceClaimResult{}, nil
@@ -193,6 +335,10 @@ func (c *Coordinator) ForceAcquireClaim(agentID string, req ClaimRequest, expect
 	existing.Agent = agentID
 	existing.AgentName = agentName
 	existing.ClaimedAt = time.Now().UTC()
+	existing.Intent = req.Intent
+	existing.IntentTQ = append([]byte(nil), req.IntentTQ...)
+	existing.ExpectedSignatureHash = req.ExpectedSignatureHash
+	existing.SignatureInvariant = req.SignatureInvariant
 
 	newHash, err := c.writeJSONBlob(existing)
 	if err != nil {
@@ -241,28 +387,169 @@ func (c *Coordinator) LoadClaim(entityKey string) (*ClaimInfo, error) {
 }
 
 // writeClaimToRef writes a claim blob and updates the given ref.
-func (c *Coordinator) writeClaimToRef(ref, agentID string, req ClaimRequest, keyHash string) error {
+func (c *Coordinator) writeClaimToRef(ref, agentID string, req ClaimRequest, keyHash string) (*ClaimInfo, error) {
 	agentName := agentID
 	if agent, err := c.GetAgent(agentID); err == nil {
 		agentName = agent.Name
 	}
 
 	info := ClaimInfo{
-		EntityKey:     req.EntityKey,
-		EntityKeyHash: keyHash,
-		File:          req.File,
-		Agent:         agentID,
-		AgentName:     agentName,
-		Mode:          req.Mode,
-		ClaimedAt:     time.Now().UTC(),
+		EntityKey:             req.EntityKey,
+		EntityKeyHash:         keyHash,
+		File:                  req.File,
+		Agent:                 agentID,
+		AgentName:             agentName,
+		Mode:                  req.Mode,
+		ClaimedAt:             time.Now().UTC(),
+		Intent:                req.Intent,
+		IntentTQ:              append([]byte(nil), req.IntentTQ...),
+		ExpectedSignatureHash: req.ExpectedSignatureHash,
+		SignatureInvariant:    req.SignatureInvariant,
 	}
 
 	h, err := c.writeJSONBlob(info)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	return c.Repo.UpdateRef(ref, h)
+	if err := c.Repo.UpdateRef(ref, h); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+// findAffectedCallerClaims inspects 1-hop pkg/codegraph callers/dependents of
+// req.EntityKey and detects active edit/body_edit claims held by other agents
+// on those caller entities.
+func (c *Coordinator) findAffectedCallerClaims(agentID string, req ClaimRequest, activeClaims []ClaimInfo) []CallerLeaseImpact {
+	var otherClaims []ClaimInfo
+	for _, cl := range activeClaims {
+		if cl.Agent == "" || cl.Agent == agentID {
+			continue
+		}
+		if cl.Mode == ClaimWatching {
+			continue
+		}
+		if cl.EntityKey == req.EntityKey {
+			continue
+		}
+		otherClaims = append(otherClaims, cl)
+	}
+	if len(otherClaims) == 0 {
+		return nil
+	}
+
+	targetName := extractEntitySymbolName(req.EntityKey)
+	if targetName == "" {
+		return nil
+	}
+
+	var callerSites []codegraph.RefSite
+	refIdx, err := c.LoadRefIndex()
+	if (err != nil || refIdx == nil) && c.Repo != nil && c.Repo.RootDir != "" {
+		refIdx, _ = codegraph.LoadOrBuildRefIndex(c.Repo)
+	}
+	if refIdx != nil {
+		callerSites = append(callerSites, refIdx.DependentsByName(targetName)...)
+	}
+
+	// Also consult persisted cross-package XrefIndex if present.
+	if xrefIdx, xErr := c.LoadXrefIndex(); xErr == nil && xrefIdx != nil {
+		suffix := "." + targetName
+		for qualName, sites := range xrefIdx.Refs {
+			if qualName == targetName || strings.HasSuffix(qualName, suffix) {
+				for _, s := range sites {
+					callerSites = append(callerSites, codegraph.RefSite{
+						FromEntity: s.Entity,
+						File:       s.File,
+						Line:       s.Line,
+					})
+				}
+			}
+		}
+	}
+
+	if len(callerSites) == 0 {
+		return nil
+	}
+
+	byKey := make(map[string]CallerLeaseImpact)
+	for _, cl := range otherClaims {
+		claimSym := extractEntitySymbolName(cl.EntityKey)
+		claimFile := filepath.ToSlash(cl.File)
+		for _, site := range callerSites {
+			if !callerSiteMatchesClaim(site, cl, claimSym, claimFile) {
+				continue
+			}
+			dedupeKey := cl.EntityKey + "\x00" + cl.Agent
+			prev, exists := byKey[dedupeKey]
+			if !exists || (site.Line > 0 && (prev.CallerLine == 0 || site.Line < prev.CallerLine)) {
+				callerFile := cl.File
+				if callerFile == "" {
+					callerFile = site.File
+				}
+				byKey[dedupeKey] = CallerLeaseImpact{
+					CallerEntityKey: cl.EntityKey,
+					CallerFile:      callerFile,
+					CallerLine:      site.Line,
+					AgentID:         cl.Agent,
+					AgentName:       cl.AgentName,
+					ClaimMode:       cl.Mode,
+				}
+			}
+		}
+	}
+
+	if len(byKey) == 0 {
+		return nil
+	}
+
+	impacts := make([]CallerLeaseImpact, 0, len(byKey))
+	for _, imp := range byKey {
+		impacts = append(impacts, imp)
+	}
+	sort.Slice(impacts, func(i, j int) bool {
+		if impacts[i].CallerFile != impacts[j].CallerFile {
+			return impacts[i].CallerFile < impacts[j].CallerFile
+		}
+		if impacts[i].CallerEntityKey != impacts[j].CallerEntityKey {
+			return impacts[i].CallerEntityKey < impacts[j].CallerEntityKey
+		}
+		return impacts[i].AgentID < impacts[j].AgentID
+	})
+	return impacts
+}
+
+func callerSiteMatchesClaim(site codegraph.RefSite, cl ClaimInfo, claimSym, claimFile string) bool {
+	if site.FromEntity == cl.EntityKey {
+		return true
+	}
+	siteSym := extractEntitySymbolName(site.FromEntity)
+	if claimSym == "" || siteSym == "" || claimSym != siteSym {
+		return false
+	}
+	siteFile := filepath.ToSlash(site.File)
+	if claimFile != "" && siteFile != "" && claimFile != siteFile {
+		return false
+	}
+	return true
+}
+
+// extractEntitySymbolName extracts the bare declaration symbol name from a
+// graft entity identity key, export key, or qualified name.
+func extractEntitySymbolName(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return ""
+	}
+	if idx := strings.Index(key, "#sub:"); idx >= 0 {
+		key = key[:idx]
+	}
+	name := extractNameFromKey(key)
+	if idx := strings.LastIndex(name, "."); idx >= 0 && idx+1 < len(name) {
+		name = name[idx+1:]
+	}
+	return strings.TrimSpace(name)
 }
 
 // ReleaseClaim removes a claim using the two-step tombstone protocol:
