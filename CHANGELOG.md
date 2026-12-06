@@ -1,5 +1,84 @@
 # Changelog
 
+## v0.11.0
+
+`v0.11.0` establishes Graft's two-layer architecture—separating a pure,
+zero-coordination chunk-native VCS (**Layer 1**) from multi-agent coordination
+and governed execution (**Layer 2**), enforced by CI import-boundary tests.
+
+### Layer 1: Next-Gen Chunk-Native VCS
+
+Pure structural version control with zero coupling to coordination packages.
+
+- **Extraction, Hashing, and Sub-Chunking**: Upgraded to `gotreesitter` RC3
+  (`4.90×` faster / `5.04×` lower memory parallel entity extraction). Added
+  `SignatureHash`, language-aware `SkeletonHash`, threshold sub-declaration
+  chunking (`>120` lines or `>4 KiB`), and cross-granularity normalization.
+- **Repository Format v2 & Deduplicated Chunk Store**: Introduced Repository
+  Format v2 with the `GCBI` `chunk_blobs.idx` deduplicated chunk store,
+  `graft migrate` for seamless v1-to-v2 upgrades, persisted-chunk execution
+  paths for merge/blame/log/cherry-pick, and automatic v2 fetch dedup
+  registration.
+- **Binary Staging Index & Pack Delta Compression**: Added the `GIDX v2`
+  binary staging index (`2.09×` faster `graft status`, `-44.3%` allocations)
+  and 8-byte copy+insert pack delta compression.
+- **206-Language CodeGraph & Workspace Federation**: Extracted the
+  206-language `pkg/codegraph` engine with multi-repo federated `CodeGraph`
+  and semantic workspace queries (`graft workspace search`,
+  `graft workspace impact`), backed by a CI-enforced zero-import Layer 1 /
+  Layer 2 boundary.
+- **TurboQuant Semantic Index & Search**: Integrated TurboQuant `v0.3.0`
+  (`pkg/tqindex`) with the `GTQV v1` binary vector index (`~33 µs` AVX2
+  `FastScan` / `~100 µs` Matryoshka over 1,000 × 384d chunks), 2-bit
+  Delta-TQ lineage residuals, a Tier-0 offline structural embedder plus a
+  Tier-1 HTTP embeddings client, `.gtqv` pack sidecar search and GC scoping,
+  `graft grep --semantic`, `graft log --semantic-drift`,
+  `graft vectors stats|index|verify`, and pure Layer 1 MCP tools
+  (`graft_ci_semantic_search`, `graft_ci_semantic_drift`).
+- **Whole-Tree Structural Merge & Rename Continuity**: Wired whole-tree
+  `Repo.MergeTrees` into `graft merge` to resolve cross-file move+edit chunks,
+  emit non-blocking `semantic-duplicate-candidate` advisories, and track
+  cross-commit renames with Tier-3 TurboQuant continuity.
+- **Zero-Worktree Virtual Slices & Next-Gen Diagnostics**: Added
+  zero-worktree virtual chunk slices (`pkg/repo/slice.go`,
+  `graft_slice_checkout`, `graft_slice_patch`) and expanded `graft doctor`
+  diagnostics for Format v2, `GCBI`, `GIDX v2`, and `GTQV` sidecar health.
+
+### Layer 2: Agent Coordination & Collaboration Through VCS
+
+Built on top of Layer 1 structural objects, code graphs, and vector lineage.
+
+- **Sharded Feeds & Batch CAS Sync**: Replaced single-ref contention with
+  per-agent sharded coordination feeds (`refs/coord/feeds/<agent-id>`),
+  `ObservedTips` vector clocks, epoch checkpoints, and incremental
+  fast-forward batch CAS coord push.
+- **3D Orthogonal Leases & Semantic Collision Radar**: Added 3D orthogonal
+  lease scopes (`body_edit`, `signature_edit`, `editing`, `watching`) with
+  `ValidateBodyEditInvariance`, 1-hop caller impact checks, ~148B `IntentTQ`
+  semantic collision radar, and Arbiter policy enforcement wired into
+  `graft coord claim` and `graft_coord_claim`.
+- **Graph+TQ Codebase Decomposition**: Added weighted 3-channel Graph+TQ
+  codebase decomposition (`graft coord decompose --create-plan`) with
+  transactional contract-first plan materialization and automatic rollback on
+  failure.
+- **Speculative Merge Matrix, Overlay Sandboxes & Live MCP**: Added continuous
+  pairwise `SpeculativeMergeMatrix` tracking in `coordd`, fail-closed
+  `host-bwrap` ephemeral scoped overlay sandboxes with
+  `os.OpenRoot`/`O_NOFOLLOW` draft syncing (`graft_spawn`), and live MCP
+  speculative-collision and feed push notifications (`graft mcp --watch`,
+  `graft_coord_subscribe`, `graft_coordd_speculative_status`,
+  `graft_coordd_sync_overlay_draft`).
+- **Federated Cross-Repo Impact Analysis**: Upgraded multi-language
+  cross-repo `AnalyzeImpact` to run directly on federated `CodeGraph`.
+
+### Requires
+
+- Go 1.25+
+- gotreesitter v1.0.0-rc.2+ (RC3 snapshot)
+- m31labs.dev/turboquant v0.3.0+
+- m31labs.dev/arbiter v1.9.0+
+- m31labs.dev/canopy v0.18.0+
+
 ## v0.10.0
 
 ### Release Readiness

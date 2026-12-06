@@ -6,7 +6,14 @@ Git treats source files as bags of lines. Two developers add different functions
 
 **graft** is a standalone version control system that decomposes source into structural entities via [gotreesitter](https://github.com/odvcencio/gotreesitter) — functions, methods, classes, imports — and merges at that level. Independent additions merge cleanly. Import blocks get set-union merged. Only genuine semantic overlaps produce conflicts.
 
-That structural recording point is what makes the rest of graft possible. Once changes are recorded against entities instead of line hunks, graft can coordinate work on real code objects, record governed decisions around them, and give agents a shared runtime that is tied directly to version control instead of bolted on beside it.
+That structural recording point is what makes the rest of graft possible. Once changes are recorded against entities instead of line hunks, graft can index semantics, coordinate work on real code objects, record governed decisions around them, and give agents a shared runtime tied directly to version control instead of bolted on beside it.
+
+## Two-Layer Architecture (`v0.11.0`)
+
+Graft separates pure version control from multi-agent coordination with a CI-enforced zero-import boundary:
+
+- **Layer 1 — Chunk-Native VCS & TurboQuant**: Pure structural VCS powered by `gotreesitter` (206 languages), Repository Format v2 (`GCBI` deduplicated chunk store, `GIDX v2` binary staging index, 8-byte copy+insert pack deltas), whole-tree cross-file move+edit merging (`Repo.MergeTrees`), federated `pkg/codegraph` cross-repo intelligence, zero-worktree virtual chunk slices, and `pkg/tqindex` (`GTQV v1` binary TurboQuant vector indexes for `graft grep --semantic`, `graft log --semantic-drift`, and `graft vectors`).
+- **Layer 2 — Multi-Agent Coordination & Governed Runtime**: Contention-free per-agent sharded feeds (`refs/coord/feeds/<agent-id>`) with `ObservedTips` vector clocks, 3D orthogonal leases (`body_edit`, `signature_edit`, `editing`, `watching`) with ~148B `IntentTQ` semantic collision radar and Arbiter enforcement, Graph+TQ codebase decomposition (`graft coord decompose --create-plan`), `coordd` pairwise `SpeculativeMergeMatrix`, fail-closed `host-bwrap` overlay sandboxes, and live MCP push notifications (`graft mcp --watch`).
 
 ## Agent Skill
 
@@ -62,7 +69,8 @@ graft doctor --global
 
 ## Release
 
-The `v0.10.0` release adds auditable release artifacts and preflight checks. Tag
+The `v0.11.0` release introduces the two-layer chunk-native VCS + TurboQuant +
+multi-agent coordination architecture on top of auditable release tooling. Tag
 builds produce cross-platform binaries with embedded version, commit, and build
 time metadata, then emit checksum manifests, SBOM, provenance, and optional
 signature metadata.
@@ -70,7 +78,7 @@ signature metadata.
 Before cutting a release, run:
 
 ```bash
-graft release check --version v0.10.0 --changelog CHANGELOG.md
+graft release check --version v0.11.0 --changelog CHANGELOG.md
 go test ./...
 ```
 
@@ -142,8 +150,10 @@ graft commit -m <message>             Record changes
 graft status                          Show working tree status
 graft diff [ref1..ref2] [--staged] [--entity] [--review] [--json]
                                       Show changes (line-level, entity-level, or review summary)
-graft log [--oneline] [-n N] [--entity <selector>]  Show commit history
+graft log [--oneline] [-n N] [--entity <selector>] [--semantic-drift]  Show commit history or semantic drift
 graft show [commit-ish]               Show commit metadata and changed files
+graft vectors stats|index|verify      Inspect, build, and verify GTQV semantic vector indexes
+graft migrate                         Upgrade a repository to Format v2 (GCBI chunk store)
 graft workflows [topic]               Show common workflow guides
 graft protocol [--json]               Show the supported remote protocol contract
 graft completion [shell]              Generate shell completion scripts
@@ -185,8 +195,8 @@ graft tag [name] [--sign|--sign-key <path>] [--verify <name>]  List, create, sig
 **Working Tree**
 ```
 graft clean [-n] [-f] [-d]            Remove untracked files from the working tree
-graft grep [-i] [-F] [--entity] [--kind <kind>] [--json] <pattern>
-                                      Search file content or entity names for a pattern
+graft grep [-i] [-F] [--entity] [--semantic] [--kind <kind>] [--json] <pattern>
+                                      Search file content, entity names, or semantic vector index
 graft stash [push|pop|apply|list|drop|show]  Stash and restore working directory changes
 graft reset [paths...]                Unstage paths (restore index from HEAD)
 graft rm [--cached] <paths...>        Remove paths from index and/or working tree
@@ -234,6 +244,7 @@ graft workon --as <name>              Join coordination as an agent identity
 graft workon --recover --as <name>    Replace a stale or missing local coordination identity
 graft coord                           Show coordination dashboard
 graft coord check [--stale-after <duration>]  Inspect claims/impact before acting
+graft coord decompose [--create-plan] Partition a codebase via Graph+TQ channels into a shared plan
 graft coord cleanup-stale [--dry-run] [--stale-after <duration>]  Remove stale coordination agents and their claims
 graft coord plan ...                  Manage canonical shared plans in refs/coord/plans/
 graft coord note ...                  Manage shared scratch/handoff/status notes in refs/coord/notes/
@@ -244,8 +255,8 @@ graft coordd exec --check-only -- <cmd...>  Evaluate coordd policy without execu
 graft coordd spawn ...                Authorize or launch governed child workstreams
 graft coordd spawn-trace --id <id> --json --redact  Export support-safe policy traces
 graft coordd guard doctor [--json] [--profile <profile>]  Check sandbox backend health
-graft workspace ...                   Register related repos for cross-repo coordination
-graft mcp ...                         Expose graft as an MCP server for AI hosts
+graft workspace ...                   Register repos and run federated search/impact (`search`, `impact`)
+graft mcp [--watch] ...               Expose graft as an MCP server with live push notifications
 ```
 
 ### Exit Codes
@@ -432,15 +443,17 @@ graft diff main..feature --json
 
 | Package | Purpose |
 |---------|---------|
-| `pkg/object` | Content-addressed store with atomic writes and pack files |
-| `pkg/entity` | Tree-sitter entity extraction and reconstruction |
+| `pkg/object` | Content-addressed store with atomic writes, `GCBI` chunk index, and copy+insert pack deltas |
+| `pkg/entity` | Tree-sitter entity extraction, `SignatureHash`/`SkeletonHash`, sub-chunking, and reconstruction |
+| `pkg/codegraph` | 206-language cross-reference, export, and federated workspace code graph (Layer 1) |
+| `pkg/tqindex` | TurboQuant `GTQV v1` binary vector index, Delta-TQ lineage, and Tier-0/Tier-1 embedders (Layer 1) |
 | `pkg/diff3` | Myers diff + three-way line merge |
 | `pkg/diff` | Entity-level diff computation |
 | `pkg/merge` | Structural three-way merge orchestrator |
-| `pkg/repo` | Repository operations (init, commit, branch, checkout, merge, rebase, stash, bisect, ...) |
-| `pkg/coord` | Shared coordination state stored in `refs/coord/` |
-| `pkg/coordd` | Local coordination daemon, governed execution, spawn, traces |
-| `pkg/remote` | Remote sync, pack transport, and protocol client |
+| `pkg/repo` | Repository operations (`GIDX v2`, Format v2, whole-tree `MergeTrees`, virtual chunk slices, ...) |
+| `pkg/coord` | Sharded coordination feeds, 3D leases, `IntentTQ` radar, Graph+TQ decomposition (`refs/coord/`) |
+| `pkg/coordd` | Local coordination daemon, `SpeculativeMergeMatrix`, `host-bwrap` overlay sandboxes, traces |
+| `pkg/remote` | Remote sync, pack transport, batch CAS coord push, and protocol client |
 | `pkg/userconfig` | Global user configuration (`~/.graftconfig`) |
 
 ## Language support
@@ -493,6 +506,9 @@ What exists:
 ## Dependencies
 
 - [gotreesitter](https://github.com/odvcencio/gotreesitter) — Pure-Go tree-sitter runtime (206 languages, no CGo)
+- `m31labs.dev/turboquant` — Quantized vector indexing and AVX2 `FastScan` similarity search
+- `m31labs.dev/arbiter` — Policy engine for governed execution and claim enforcement
+- `m31labs.dev/canopy` — Structural analysis and graph utilities
 - [cobra](https://github.com/spf13/cobra) — CLI framework
 - [klauspost/compress](https://github.com/klauspost/compress) — Zstd compression for pack transport
 - [golang.org/x/crypto](https://pkg.go.dev/golang.org/x/crypto) — SSH key parsing and challenge/response auth
