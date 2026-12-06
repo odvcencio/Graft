@@ -5,12 +5,14 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/odvcencio/graft/pkg/coord"
@@ -24,6 +26,10 @@ import (
 
 //go:embed default_spawn_policy.arb
 var defaultSpawnPolicySource []byte
+
+// overlayBwrapAvailability is a package-level hook for testing fail-closed
+// host-bwrap enforcement on overlay sandbox spawns deterministically.
+var overlayBwrapAvailability = bwrapAvailability
 
 type SpawnRequest struct {
 	Name              string   `json:"name"`
@@ -129,6 +135,7 @@ type SpawnRecord struct {
 	OverlayUpperDir    string                `json:"overlay_upper_dir,omitempty"`
 	OverlayLeasedPaths []string              `json:"overlay_leased_paths,omitempty"`
 	OverlayMode        OverlayMode           `json:"overlay_mode,omitempty"`
+	OverlayBwrapArgs   []string              `json:"overlay_bwrap_args,omitempty"`
 	StartedAt          time.Time             `json:"started_at"`
 }
 
@@ -141,8 +148,11 @@ func (r *SpawnRecord) OverlaySandbox() *PreparedOverlaySandbox {
 	}
 	agentDir := filepath.Clean(r.OverlaySandboxPath)
 	stateRoot := strings.TrimSpace(r.OverlayStateRoot)
-	if stateRoot == "" {
-		stateRoot = filepath.Dir(agentDir)
+	if stateRoot == "" && strings.TrimSpace(r.RepoRoot) != "" {
+		stateRoot = defaultOverlayStateRoot(filepath.Clean(r.RepoRoot))
+	}
+	if stateRoot != "" {
+		stateRoot = filepath.Clean(stateRoot)
 	}
 	upperDir := strings.TrimSpace(r.OverlayUpperDir)
 	if upperDir == "" {
@@ -156,12 +166,13 @@ func (r *SpawnRecord) OverlaySandbox() *PreparedOverlaySandbox {
 		AgentID:     filepath.Base(agentDir),
 		Mode:        mode,
 		BaseRootDir: r.RepoRoot,
-		StateRoot:   filepath.Clean(stateRoot),
+		StateRoot:   stateRoot,
 		AgentDir:    agentDir,
 		UpperDir:    filepath.Clean(upperDir),
 		WorkDir:     filepath.Join(agentDir, "work"),
 		MergedDir:   filepath.Join(agentDir, "merged"),
 		LeasedPaths: append([]string(nil), r.OverlayLeasedPaths...),
+		BwrapArgs:   append([]string(nil), r.OverlayBwrapArgs...),
 	}
 }
 
@@ -424,11 +435,32 @@ func AttachSpawnWithContext(ctx context.Context, r *repo.Repo, id string, heartb
 		heartbeatInterval = 5 * time.Second
 	}
 
-	cmd := exec.CommandContext(execContext(ctx), record.Command[0], record.Command[1:]...)
+	var cmd *exec.Cmd
+	if strings.TrimSpace(record.OverlaySandboxPath) != "" {
+		if err := overlayBwrapAvailability(r, record.RequestedProfile); err != nil {
+			finished, _ := FinishSpawn(r.GraftDir, id, "failed", record.ChildAgentID)
+			wrapErr := fmt.Errorf("attach overlay spawn %q requires host-bwrap backend: %w", id, err)
+			if finished != nil {
+				return finished, wrapErr
+			}
+			return record, wrapErr
+		}
+		if len(record.OverlayBwrapArgs) == 0 {
+			finished, _ := FinishSpawn(r.GraftDir, id, "failed", record.ChildAgentID)
+			wrapErr := fmt.Errorf("attach overlay spawn %q missing persisted bwrap args", id)
+			if finished != nil {
+				return finished, wrapErr
+			}
+			return record, wrapErr
+		}
+		cmd = exec.CommandContext(execContext(ctx), "bwrap", record.OverlayBwrapArgs...)
+	} else {
+		cmd = exec.CommandContext(execContext(ctx), record.Command[0], record.Command[1:]...)
+		cmd.Dir = coorddSpawnDir(r)
+	}
 	cmd.Stdin = execInput(execIO.Stdin, os.Stdin)
 	cmd.Stdout = execOutput(execIO.Stdout, os.Stdout)
 	cmd.Stderr = execOutput(execIO.Stderr, os.Stderr)
-	cmd.Dir = coorddSpawnDir(r)
 
 	lease := BuildSpawnLease(record)
 	env := make([]string, 0, len(lease.Env))
@@ -450,6 +482,8 @@ func AttachSpawnWithContext(ctx context.Context, r *repo.Repo, id string, heartb
 	}
 	record.PID = cmd.Process.Pid
 	if err := SaveSpawnRecord(r.GraftDir, record); err != nil {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
 		_, _ = FinishSpawn(r.GraftDir, id, "failed", record.ChildAgentID)
 		return record, err
 	}
@@ -732,37 +766,25 @@ func buildOverlayDraftTree(r *repo.Repo, baseTree object.Hash, sandbox *Prepared
 	upperRoot := filepath.Clean(sandbox.UpperDir)
 	for _, diff := range diffs {
 		relPath := strings.TrimSpace(diff.Path)
-		if relPath == "" || strings.HasPrefix(relPath, "/") || strings.Contains(relPath, "\\") {
+		if relPath == "" || strings.HasPrefix(relPath, "/") || strings.Contains(relPath, "\\") || strings.ContainsRune(relPath, '\x00') {
 			return "", fmt.Errorf("invalid diff path %q", diff.Path)
+		}
+		for _, seg := range strings.Split(relPath, "/") {
+			if seg == "" || seg == "." || seg == ".." {
+				return "", fmt.Errorf("invalid diff path segment %q in %q", seg, diff.Path)
+			}
+			if isReservedVCSSegment(seg) {
+				return "", fmt.Errorf("reserved VCS segment %q not permitted in overlay draft path %q", seg, diff.Path)
+			}
 		}
 
 		switch diff.Kind {
 		case OverlayChangeDeleted:
 			delete(entriesByPath, relPath)
 		case OverlayChangeAdded, OverlayChangeModified:
-			upperPath := diff.UpperPath
-			if strings.TrimSpace(upperPath) == "" {
-				upperPath = filepath.Join(upperRoot, filepath.FromSlash(relPath))
-			}
-			upperPath = filepath.Clean(upperPath)
-			if !isSubpathOrEqual(upperRoot, upperPath) {
-				return "", fmt.Errorf("upper file %q escapes sandbox upper dir %q", upperPath, upperRoot)
-			}
-
-			info, err := os.Lstat(upperPath)
+			data, fileMode, err := readUpperRegularFileNoFollow(upperRoot, relPath, diff.UpperPath)
 			if err != nil {
-				return "", fmt.Errorf("stat upper file %s: %w", relPath, err)
-			}
-			if info.Mode()&os.ModeSymlink != 0 {
-				return "", fmt.Errorf("symlink not permitted in overlay draft path %s", relPath)
-			}
-			if !info.Mode().IsRegular() {
-				return "", fmt.Errorf("non-regular file not permitted in overlay draft path %s", relPath)
-			}
-
-			data, err := os.ReadFile(upperPath)
-			if err != nil {
-				return "", fmt.Errorf("read upper file %s: %w", relPath, err)
+				return "", err
 			}
 			blobHash, err := r.Store.WriteBlob(&object.Blob{Data: data})
 			if err != nil {
@@ -770,7 +792,7 @@ func buildOverlayDraftTree(r *repo.Repo, baseTree object.Hash, sandbox *Prepared
 			}
 
 			mode := object.TreeModeFile
-			if info.Mode().Perm()&0o111 != 0 {
+			if fileMode.Perm()&0o111 != 0 {
 				mode = object.TreeModeExecutable
 			}
 			entriesByPath[relPath] = repo.TreeFileEntry{
@@ -866,6 +888,91 @@ func buildOverlayDraftTree(r *repo.Repo, baseTree object.Hash, sandbox *Prepared
 	return writeTreeNode(root)
 }
 
+// readUpperRegularFileNoFollow safely reads a regular file from upperRoot at
+// relPath while defending against live symlink TOCTOU attacks: it rejects any
+// mismatched UpperPath, Lstat-walks every intermediate ancestor under upperRoot
+// to ensure no directory component is a symlink, opens the target strictly
+// inside an os.Root handle using O_NOFOLLOW, verifies f.Stat().Mode().IsRegular()
+// on the open file descriptor, and reads directly from that descriptor.
+func readUpperRegularFileNoFollow(upperRoot, relPath, rawUpperPath string) ([]byte, os.FileMode, error) {
+	relOS := filepath.FromSlash(relPath)
+	expectedPath := filepath.Clean(filepath.Join(upperRoot, relOS))
+	if !isSubpathOrEqual(upperRoot, expectedPath) {
+		return nil, 0, fmt.Errorf("upper file %q escapes sandbox upper dir %q", expectedPath, upperRoot)
+	}
+	if strings.TrimSpace(rawUpperPath) != "" && filepath.Clean(rawUpperPath) != expectedPath {
+		return nil, 0, fmt.Errorf("upper file %q does not match expected path %q", rawUpperPath, expectedPath)
+	}
+
+	// Verify upperRoot itself is a real directory, not a symlink.
+	rootInfo, err := os.Lstat(upperRoot)
+	if err != nil {
+		return nil, 0, fmt.Errorf("stat sandbox upper dir %q: %w", upperRoot, err)
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+		return nil, 0, fmt.Errorf("sandbox upper dir %q must be a real directory", upperRoot)
+	}
+
+	// Lstat-walk every intermediate ancestor segment under upperRoot.
+	parts := strings.Split(relPath, "/")
+	cur := upperRoot
+	for _, seg := range parts[:len(parts)-1] {
+		cur = filepath.Join(cur, seg)
+		ancInfo, err := os.Lstat(cur)
+		if err != nil {
+			return nil, 0, fmt.Errorf("stat upper ancestor %s: %w", relPath, err)
+		}
+		if ancInfo.Mode()&os.ModeSymlink != 0 {
+			return nil, 0, fmt.Errorf("symlink not permitted in overlay draft ancestor path %s", relPath)
+		}
+		if !ancInfo.IsDir() {
+			return nil, 0, fmt.Errorf("non-directory ancestor in overlay draft path %s", relPath)
+		}
+	}
+
+	// Pin traversal strictly within upperRoot via os.OpenRoot, re-verify leaf
+	// is not a symlink, and open with O_NOFOLLOW to close the TOCTOU window.
+	rootHandle, err := os.OpenRoot(upperRoot)
+	if err != nil {
+		return nil, 0, fmt.Errorf("open sandbox upper root: %w", err)
+	}
+	defer rootHandle.Close()
+
+	linfo, err := rootHandle.Lstat(relOS)
+	if err != nil {
+		return nil, 0, fmt.Errorf("stat upper file %s: %w", relPath, err)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, 0, fmt.Errorf("symlink not permitted in overlay draft path %s", relPath)
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, 0, fmt.Errorf("non-regular file not permitted in overlay draft path %s", relPath)
+	}
+
+	f, err := os.OpenFile(expectedPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, 0, fmt.Errorf("open upper file %s (nofollow): %w", relPath, err)
+	}
+	defer f.Close()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, 0, fmt.Errorf("fstat upper file %s: %w", relPath, err)
+	}
+	if !finfo.Mode().IsRegular() {
+		return nil, 0, fmt.Errorf("non-regular file not permitted in overlay draft path %s", relPath)
+	}
+	if !os.SameFile(linfo, finfo) {
+		return nil, 0, fmt.Errorf("upper file %s changed concurrently during read", relPath)
+	}
+
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, 0, fmt.Errorf("read upper file %s: %w", relPath, err)
+	}
+	return data, finfo.Mode(), nil
+}
+
 func SpawnDetached(r *repo.Repo, activeAgentID string, req SpawnRequest) (*SpawnResult, error) {
 	prepared, cfg, err := prepareSpawn(r, activeAgentID, req)
 	if err != nil {
@@ -873,7 +980,16 @@ func SpawnDetached(r *repo.Repo, activeAgentID string, req SpawnRequest) (*Spawn
 	}
 	result := prepared
 	record := result.Record
-	cleanupOverlayOnErr := func() {
+	cleanupOnErr := func() {
+		if record != nil && record.PID > 0 {
+			if proc, findErr := os.FindProcess(record.PID); findErr == nil {
+				_ = proc.Kill()
+			}
+			record.PID = 0
+		}
+		if record != nil && record.BootstrapCoord {
+			_ = finishSpawnCoordIdentity(r, record)
+		}
 		if result.OverlaySandbox != nil {
 			_ = result.OverlaySandbox.Cleanup()
 		}
@@ -881,9 +997,13 @@ func SpawnDetached(r *repo.Repo, activeAgentID string, req SpawnRequest) (*Spawn
 
 	switch result.Backend {
 	case "host-direct":
+		if result.OverlaySandbox != nil {
+			cleanupOnErr()
+			return result, fmt.Errorf("overlay sandbox spawn requires host-bwrap backend, got host-direct")
+		}
 		pid, stdoutPath, stderrPath, err := startDetachedDirect(r, result.ActionInput, result.SpawnDecision.Action, result.RequestedProfile, result.EffectiveProfile, record)
 		if err != nil {
-			cleanupOverlayOnErr()
+			cleanupOnErr()
 			return result, err
 		}
 		record.PID = pid
@@ -892,32 +1012,36 @@ func SpawnDetached(r *repo.Repo, activeAgentID string, req SpawnRequest) (*Spawn
 	case "host-bwrap":
 		pid, stdoutPath, stderrPath, err := startDetachedBwrap(r, result.ActionInput, result.SpawnDecision.Action, result.RequestedProfile, result.EffectiveProfile, record, result.OverlaySandbox)
 		if err != nil {
-			cleanupOverlayOnErr()
+			cleanupOnErr()
 			return result, err
 		}
 		record.PID = pid
 		record.StdoutPath = stdoutPath
 		record.StderrPath = stderrPath
 	case "container":
+		if result.OverlaySandbox != nil {
+			cleanupOnErr()
+			return result, fmt.Errorf("overlay sandbox spawn requires host-bwrap backend, got container")
+		}
 		runtimeName, containerID, err := startDetachedContainer(r, cfg, result.ActionInput, result.SpawnDecision.Action, result.RequestedProfile, result.EffectiveProfile, record)
 		if err != nil {
-			cleanupOverlayOnErr()
+			cleanupOnErr()
 			return result, err
 		}
 		record.ContainerRuntime = runtimeName
 		record.ContainerID = containerID
 	default:
-		cleanupOverlayOnErr()
+		cleanupOnErr()
 		return result, fmt.Errorf("unknown coordd backend %q", result.Backend)
 	}
 
 	if err := activateSpawnTaskBinding(r, record); err != nil {
-		cleanupOverlayOnErr()
+		cleanupOnErr()
 		return result, err
 	}
 
 	if err := SaveSpawnRecord(r.GraftDir, record); err != nil {
-		cleanupOverlayOnErr()
+		cleanupOnErr()
 		return result, err
 	}
 
@@ -968,7 +1092,10 @@ func AuthorizeSpawn(r *repo.Repo, activeAgentID string, req SpawnRequest) (*Spaw
 	record := result.Record
 	record.Status = "authorized"
 	record.LastHeartbeatAt = record.StartedAt
-	cleanupOverlayOnErr := func() {
+	cleanupOnErr := func() {
+		if record != nil && record.BootstrapCoord {
+			_ = finishSpawnCoordIdentity(r, record)
+		}
 		if result.OverlaySandbox != nil {
 			_ = result.OverlaySandbox.Cleanup()
 		}
@@ -976,13 +1103,13 @@ func AuthorizeSpawn(r *repo.Repo, activeAgentID string, req SpawnRequest) (*Spaw
 
 	if record.BootstrapCoord {
 		if err := touchSpawnCoordIdentity(r, record); err != nil {
-			cleanupOverlayOnErr()
+			cleanupOnErr()
 			return result, err
 		}
 	}
 
 	if err := SaveSpawnRecord(r.GraftDir, record); err != nil {
-		cleanupOverlayOnErr()
+		cleanupOnErr()
 		return result, err
 	}
 
@@ -1264,9 +1391,25 @@ func prepareSpawn(r *repo.Repo, activeAgentID string, req SpawnRequest) (*SpawnR
 		result.SnapshotID = snapshotID
 	}
 
-	backendName, effectiveProfile, degradations, err := selectSpawnBackend(r, cfg, requestedProfile, spawnInput.Spawn.Runtime)
-	if err != nil {
-		return result, nil, err
+	var (
+		backendName      string
+		effectiveProfile RuntimeProfile
+		degradations     []string
+	)
+	if req.UseOverlaySandbox {
+		if normalizeSpawnRuntime(spawnInput.Spawn.Runtime) == "container" {
+			return result, nil, fmt.Errorf("overlay sandbox spawn is incompatible with container runtime; requires host-bwrap")
+		}
+		if err := overlayBwrapAvailability(r, requestedProfile); err != nil {
+			return result, nil, fmt.Errorf("overlay sandbox spawn requires host-bwrap backend: %w", err)
+		}
+		backendName = "host-bwrap"
+		effectiveProfile = requestedProfile
+	} else {
+		backendName, effectiveProfile, degradations, err = selectSpawnBackend(r, cfg, requestedProfile, spawnInput.Spawn.Runtime)
+		if err != nil {
+			return result, nil, err
+		}
 	}
 	result.Backend = backendName
 	result.EffectiveProfile = effectiveProfile
@@ -1327,6 +1470,7 @@ func prepareSpawn(r *repo.Repo, activeAgentID string, req SpawnRequest) (*SpawnR
 		record.OverlayUpperDir = sandbox.UpperDir
 		record.OverlayLeasedPaths = append([]string(nil), sandbox.LeasedPaths...)
 		record.OverlayMode = sandbox.Mode
+		record.OverlayBwrapArgs = append([]string(nil), sandbox.BwrapArgs...)
 		if sandbox.FallbackReason != "" {
 			result.Degradations = append(result.Degradations, sandbox.FallbackReason)
 			record.Degradations = append(record.Degradations, sandbox.FallbackReason)
@@ -1341,6 +1485,9 @@ func prepareSpawn(r *repo.Repo, activeAgentID string, req SpawnRequest) (*SpawnR
 		}
 	}
 	if err := refreshSpawnTaskBinding(r, record); err != nil {
+		if record.BootstrapCoord {
+			_ = finishSpawnCoordIdentity(r, record)
+		}
 		if overlaySandbox != nil {
 			_ = overlaySandbox.Cleanup()
 		}

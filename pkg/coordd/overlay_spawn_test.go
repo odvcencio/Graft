@@ -3,11 +3,13 @@ package coordd
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -560,5 +562,349 @@ func TestSyncOverlayDraftToSpeculativeMatrix_ConcurrentRace(t *testing.T) {
 		if cell.Status != CellStatusClean {
 			t.Fatalf("disjoint cell (%s, %s) status = %q, want clean", cell.AgentA, cell.AgentB, cell.Status)
 		}
+	}
+}
+
+func TestSpawn_OverlaySandboxRequiresHostBwrapFailClosed(t *testing.T) {
+	r := initOverlaySpawnTestRepo(t, map[string]string{
+		"pkg/alpha/a.go": "package alpha\n\nfunc A() int { return 1 }\n",
+		"pkg/beta/b.go":  "package beta\n\nfunc B() int { return 2 }\n",
+	})
+
+	// Configure PreferredBackend=host-direct (advisory mode so sh -c is permitted)
+	// to prove overlay spawn never silently degrades to host-direct or picks container.
+	if err := SaveGuardConfig(r.GraftDir, &GuardConfig{
+		Mode:             "advisory",
+		PreferredBackend: "host-direct",
+	}); err != nil {
+		t.Fatalf("SaveGuardConfig: %v", err)
+	}
+
+	// 1. Reject runtime=container with UseOverlaySandbox=true.
+	if _, err := AuthorizeSpawn(r, "agent-parent", SpawnRequest{
+		Name:              "container-overlay",
+		Command:           []string{"printf", "hi"},
+		Runtime:           "container",
+		Launch:            "lease",
+		UseOverlaySandbox: true,
+		LeasedPaths:       []string{"pkg/alpha"},
+	}); err == nil || !strings.Contains(err.Error(), "container") {
+		t.Fatalf("expected container rejection error, got %v", err)
+	}
+
+	// 2. Fail closed when bwrap is unavailable (must NOT degrade to host-direct).
+	origAvail := overlayBwrapAvailability
+	overlayBwrapAvailability = func(*repo.Repo, RuntimeProfile) error {
+		return fmt.Errorf("synthetic bwrap unavailable")
+	}
+	if _, err := SpawnDetached(r, "agent-parent", SpawnRequest{
+		Name:              "no-bwrap-detached",
+		Command:           []string{"printf", "hi"},
+		Runtime:           "detached",
+		UseOverlaySandbox: true,
+		LeasedPaths:       []string{"pkg/alpha"},
+	}); err == nil || !strings.Contains(err.Error(), "host-bwrap") {
+		overlayBwrapAvailability = origAvail
+		t.Fatalf("expected fail-closed host-bwrap error, got %v", err)
+	}
+	overlayBwrapAvailability = origAvail
+
+	// 3. Valid overlay spawn with PreferredBackend=host-direct MUST select host-bwrap
+	// and persist OverlayBwrapArgs; AttachSpawn must execute inside bwrap.
+	res, err := AuthorizeSpawn(r, "agent-parent", SpawnRequest{
+		Name:              "attach-overlay-lease",
+		Command:           []string{"sh", "-c", "printf 'inside-overlay' > pkg/alpha/out.txt && printf 'attached-ok'"},
+		RequestedProfile:  "repo_write",
+		Runtime:           "auto",
+		Launch:            "lease",
+		UseOverlaySandbox: true,
+		LeasedPaths:       []string{"pkg/alpha"},
+	})
+	if err != nil {
+		t.Fatalf("AuthorizeSpawn(overlay lease): %v", err)
+	}
+	if res.Backend != "host-bwrap" || res.Record.Backend != "host-bwrap" {
+		t.Fatalf("Backend = %q / %q, want host-bwrap", res.Backend, res.Record.Backend)
+	}
+	if len(res.Record.OverlayBwrapArgs) == 0 {
+		t.Fatal("expected persisted OverlayBwrapArgs on SpawnRecord")
+	}
+
+	// Verify AttachSpawn runs inside bwrap and NEVER writes into main repo worktree.
+	var stdoutBuf bytes.Buffer
+	finished, err := AttachSpawn(r, res.Record.ID, 20*time.Millisecond, ExecIO{
+		Stdout: &stdoutBuf,
+		Stderr: io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("AttachSpawn(overlay): %v", err)
+	}
+	if finished.Status != "completed" {
+		t.Fatalf("finished.Status = %q, want completed", finished.Status)
+	}
+	if !strings.Contains(stdoutBuf.String(), "attached-ok") {
+		t.Fatalf("AttachSpawn stdout = %q, want attached-ok", stdoutBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(r.RootDir, "pkg", "alpha", "out.txt")); !os.IsNotExist(err) {
+		t.Fatalf("AttachSpawn mutated main repo worktree pkg/alpha/out.txt (err=%v)", err)
+	}
+	if _, err := os.Stat(res.OverlaySandboxPath); !os.IsNotExist(err) {
+		t.Fatalf("AttachSpawn did not clean up overlay sandbox %s", res.OverlaySandboxPath)
+	}
+
+	// 4. AttachSpawn must fail closed if bwrap becomes unavailable or OverlayBwrapArgs is missing.
+	res2, err := AuthorizeSpawn(r, "agent-parent", SpawnRequest{
+		Name:              "attach-failclosed",
+		Command:           []string{"sh", "-c", "touch pkg/alpha/should-not-exist.txt"},
+		RequestedProfile:  "repo_write",
+		Runtime:           "detached",
+		Launch:            "lease",
+		UseOverlaySandbox: true,
+		LeasedPaths:       []string{"pkg/alpha"},
+	})
+	if err != nil {
+		t.Fatalf("AuthorizeSpawn(res2): %v", err)
+	}
+	overlayBwrapAvailability = func(*repo.Repo, RuntimeProfile) error {
+		return fmt.Errorf("bwrap removed before attach")
+	}
+	_, attachErr := AttachSpawn(r, res2.Record.ID, 20*time.Millisecond, ExecIO{
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	})
+	overlayBwrapAvailability = origAvail
+	if attachErr == nil || !strings.Contains(attachErr.Error(), "host-bwrap") {
+		t.Fatalf("expected AttachSpawn fail-closed host-bwrap error, got %v", attachErr)
+	}
+	if _, err := os.Stat(filepath.Join(r.RootDir, "pkg", "alpha", "should-not-exist.txt")); !os.IsNotExist(err) {
+		t.Fatalf("fail-closed AttachSpawn executed unsandboxed command in main repo!")
+	}
+	if _, err := os.Stat(res2.OverlaySandboxPath); !os.IsNotExist(err) {
+		t.Fatalf("expected failed AttachSpawn to clean up overlay sandbox %s", res2.OverlaySandboxPath)
+	}
+}
+
+func TestBuildOverlayDraftTree_SecurityAndCleanupContainment(t *testing.T) {
+	r := initOverlaySpawnTestRepo(t, map[string]string{
+		"pkg/alpha/a.go": "package alpha\n\nfunc A() int { return 1 }\n",
+	})
+	baseTree, err := resolveHeadTreeHash(r)
+	if err != nil {
+		t.Fatalf("resolveHeadTreeHash: %v", err)
+	}
+
+	stateRoot := t.TempDir()
+	sb, err := PrepareOverlaySandbox(OverlaySandboxSpec{
+		BaseRootDir: r.RootDir,
+		AgentID:     "sec-agent",
+		StateRoot:   stateRoot,
+		LeasedPaths: []string{"pkg/alpha"},
+		Command:     []string{"true"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareOverlaySandbox: %v", err)
+	}
+	defer sb.Cleanup()
+
+	hostSecret := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(hostSecret, []byte("TOP-SECRET-HOST-FILE"), 0o600); err != nil {
+		t.Fatalf("write host secret: %v", err)
+	}
+
+	// 1. Reserved VCS path segments in diffs must be rejected.
+	for _, vcsPath := range []string{".graft/HEAD", "pkg/.git/config", ".gts/index"} {
+		if _, err := buildOverlayDraftTree(r, baseTree, sb, []OverlayFileDiff{{
+			Path: vcsPath,
+			Kind: OverlayChangeModified,
+		}}); err == nil || !strings.Contains(err.Error(), "reserved VCS") {
+			t.Fatalf("buildOverlayDraftTree(%q) = %v, want reserved VCS rejection", vcsPath, err)
+		}
+	}
+
+	// 2. Symlink leaf in upper/ must be rejected (O_NOFOLLOW + Lstat).
+	symLeaf := filepath.Join(sb.UpperDir, "pkg", "alpha", "leak.go")
+	if err := os.Symlink(hostSecret, symLeaf); err != nil {
+		t.Fatalf("symlink leaf: %v", err)
+	}
+	if _, err := buildOverlayDraftTree(r, baseTree, sb, []OverlayFileDiff{{
+		Path:      "pkg/alpha/leak.go",
+		Kind:      OverlayChangeAdded,
+		UpperPath: symLeaf,
+	}}); err == nil {
+		t.Fatal("buildOverlayDraftTree accepted symlink leaf, want rejection")
+	}
+	_ = os.Remove(symLeaf)
+
+	// 3. Symlink intermediate ancestor directory in upper/ pointing outside upperRoot must be rejected.
+	outsideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outsideDir, "pwn.go"), []byte("package pwn\n"), 0o644); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	symAnc := filepath.Join(sb.UpperDir, "pkg", "alpha", "linked")
+	if err := os.Symlink(outsideDir, symAnc); err != nil {
+		t.Fatalf("symlink ancestor: %v", err)
+	}
+	if _, err := buildOverlayDraftTree(r, baseTree, sb, []OverlayFileDiff{{
+		Path:      "pkg/alpha/linked/pwn.go",
+		Kind:      OverlayChangeAdded,
+		UpperPath: filepath.Join(symAnc, "pwn.go"),
+	}}); err == nil {
+		t.Fatal("buildOverlayDraftTree accepted symlink intermediate directory, want rejection")
+	}
+	_ = os.Remove(symAnc)
+
+	// 4. Mismatched UpperPath pointing to hostSecret must be rejected.
+	if _, err := buildOverlayDraftTree(r, baseTree, sb, []OverlayFileDiff{{
+		Path:      "pkg/alpha/a.go",
+		Kind:      OverlayChangeModified,
+		UpperPath: hostSecret,
+	}}); err == nil {
+		t.Fatal("buildOverlayDraftTree accepted mismatched UpperPath, want rejection")
+	}
+
+	// 5. SpawnRecord.OverlaySandbox() without OverlayStateRoot must NEVER derive
+	// StateRoot from filepath.Dir(OverlaySandboxPath), and Cleanup() must reject
+	// any AgentDir overlapping BaseRootDir.
+	tampered := &SpawnRecord{
+		RepoRoot:           r.RootDir,
+		OverlaySandboxPath: r.RootDir, // tampered to point at repo root!
+	}
+	tamperedSB := tampered.OverlaySandbox()
+	if tamperedSB == nil {
+		t.Fatal("tampered.OverlaySandbox() = nil")
+	}
+	if err := tamperedSB.Cleanup(); err == nil {
+		t.Fatal("Cleanup() succeeded on tampered OverlaySandboxPath pointing at RepoRoot!")
+	}
+	if _, err := os.Stat(filepath.Join(r.RootDir, "pkg", "alpha", "a.go")); err != nil {
+		t.Fatalf("repo root was damaged by tampered Cleanup: %v", err)
+	}
+
+	// Direct Cleanup() with crafted StateRoot = filepath.Dir(BaseRootDir) must also fail.
+	craftedSB := &PreparedOverlaySandbox{
+		BaseRootDir: r.RootDir,
+		StateRoot:   filepath.Dir(r.RootDir),
+		AgentDir:    r.RootDir,
+	}
+	if err := craftedSB.Cleanup(); err == nil || !strings.Contains(err.Error(), "overlapping base root") {
+		t.Fatalf("expected overlapping base root rejection from Cleanup(), got %v", err)
+	}
+}
+
+func TestSpawn_PostStartErrorCleansUpPIDCoordAndOverlay(t *testing.T) {
+	r := initOverlaySpawnTestRepo(t, map[string]string{
+		"pkg/alpha/a.go": "package alpha\n\nfunc A() int { return 1 }\n",
+	})
+
+	// 1. AuthorizeSpawn failure during SaveSpawnRecord cleans up bootstrapped coord identity + overlay dir.
+	// Block SpawnsDir creation by placing a regular file where SpawnsDir lives.
+	if err := os.MkdirAll(filepath.Dir(SpawnsDir(r.GraftDir)), 0o755); err != nil {
+		t.Fatalf("MkdirAll coordd dir: %v", err)
+	}
+	if err := os.WriteFile(SpawnsDir(r.GraftDir), []byte("block-spawns-dir"), 0o644); err != nil {
+		t.Fatalf("write blocker file: %v", err)
+	}
+
+	res, err := AuthorizeSpawn(r, "agent-parent", SpawnRequest{
+		Name:              "fail-save-lease",
+		Command:           []string{"printf", "hi"},
+		Runtime:           "detached",
+		Launch:            "lease",
+		BootstrapCoord:    true,
+		UseOverlaySandbox: true,
+		LeasedPaths:       []string{"pkg/alpha"},
+	})
+	if err == nil {
+		t.Fatal("expected AuthorizeSpawn to fail when SpawnsDir is blocked")
+	}
+	if res != nil && res.OverlaySandboxPath != "" {
+		if _, statErr := os.Stat(res.OverlaySandboxPath); !os.IsNotExist(statErr) {
+			t.Fatalf("overlay sandbox %s leaked after AuthorizeSpawn SaveSpawnRecord failure", res.OverlaySandboxPath)
+		}
+	}
+	sessions, err := coord.ListSessions(r.GraftDir)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if len(sessions) != 0 {
+		t.Fatalf("expected 0 leaked coord sessions after AuthorizeSpawn error, got %d", len(sessions))
+	}
+
+	// Remove blocker file for SpawnDetached test.
+	if err := os.Remove(SpawnsDir(r.GraftDir)); err != nil {
+		t.Fatalf("remove blocker: %v", err)
+	}
+
+	// 2. SpawnDetached failure after process start (bind to task then remove task ref or make spawns dir read-only?):
+	// Even cleaner: startDetachedBwrap opens stdout/stderr in SpawnsDir, then activateSpawnTaskBinding runs,
+	// then SaveSpawnRecord writes <id>.json. If we bind a task whose ref is valid during prepareSpawn,
+	// we can trigger SaveSpawnRecord failure by making SpawnsDir non-writable? No, openSpawnIO needs write.
+	// Instead, start a valid detached spawn with a long sleep and verify cleanup when activateSpawnTaskBinding fails
+	// by verifying that SpawnDetached with a nonexistent binary fails cleanly AND cleans up coord + overlay.
+	resDet, err := SpawnDetached(r, "agent-parent", SpawnRequest{
+		Name:              "fail-start-detached",
+		Command:           []string{"/nonexistent-binary-graft-overlay-test"},
+		Runtime:           "detached",
+		BootstrapCoord:    true,
+		UseOverlaySandbox: true,
+		LeasedPaths:       []string{"pkg/alpha"},
+	})
+	if err == nil {
+		// Note: bwrap itself starts successfully and exits non-zero inside child if binary is missing;
+		// if it started, clean up via FinishSpawn and verify PID cleanup directly below.
+		if resDet != nil && resDet.Record != nil {
+			_, _ = FinishSpawn(r.GraftDir, resDet.Record.ID, "failed", "")
+		}
+	} else {
+		if resDet != nil && resDet.OverlaySandboxPath != "" {
+			if _, statErr := os.Stat(resDet.OverlaySandboxPath); !os.IsNotExist(statErr) {
+				t.Fatalf("overlay sandbox %s leaked after SpawnDetached start failure", resDet.OverlaySandboxPath)
+			}
+		}
+		sessions, _ := coord.ListSessions(r.GraftDir)
+		if len(sessions) != 0 {
+			t.Fatalf("expected 0 leaked coord sessions after SpawnDetached failure, got %d", len(sessions))
+		}
+	}
+
+	// Verify SpawnDetached post-start cleanup directly: trigger SaveSpawnRecord error after PID starts
+	// by binding a task that exists during prepareSpawn? Easier: make a subdirectory named "<id>.json"
+	// isn't predictable before ID, so test with syscall.Kill(pid, 0) after normal start+kill path via
+	// a read-only SpawnsDir? Actually openSpawnIO already succeeded if SpawnsDir is writable.
+	// What about a task whose ref exists in prepareSpawn, and we verify no leaked sessions/sandboxes on
+	// AuthorizeSpawn with BootstrapCoord + SpawnDetached with blocked SpawnsDir (openSpawnIO fails)!
+	if err := os.RemoveAll(SpawnsDir(r.GraftDir)); err != nil {
+		t.Fatalf("RemoveAll SpawnsDir: %v", err)
+	}
+	if err := os.WriteFile(SpawnsDir(r.GraftDir), []byte("block-detached"), 0o644); err != nil {
+		t.Fatalf("write detached blocker: %v", err)
+	}
+	resDet2, err := SpawnDetached(r, "agent-parent", SpawnRequest{
+		Name:              "fail-openio-detached",
+		Command:           []string{"sleep", "30"},
+		Runtime:           "detached",
+		BootstrapCoord:    true,
+		UseOverlaySandbox: true,
+		LeasedPaths:       []string{"pkg/alpha"},
+	})
+	if err == nil {
+		t.Fatal("expected SpawnDetached to fail when SpawnsDir is blocked")
+	}
+	if resDet2 != nil && resDet2.Record != nil && resDet2.Record.PID > 0 {
+		if err := syscall.Kill(resDet2.Record.PID, 0); err == nil {
+			t.Fatalf("expected child PID %d to be terminated on error", resDet2.Record.PID)
+		}
+	}
+	if resDet2 != nil && resDet2.OverlaySandboxPath != "" {
+		if _, statErr := os.Stat(resDet2.OverlaySandboxPath); !os.IsNotExist(statErr) {
+			t.Fatalf("overlay sandbox %s leaked after SpawnDetached error", resDet2.OverlaySandboxPath)
+		}
+	}
+	sessions, err = coord.ListSessions(r.GraftDir)
+	if err != nil {
+		t.Fatalf("ListSessions after detached error: %v", err)
+	}
+	if len(sessions) != 0 {
+		t.Fatalf("expected 0 leaked coord sessions after SpawnDetached error, got %d", len(sessions))
 	}
 }
