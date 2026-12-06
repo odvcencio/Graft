@@ -238,6 +238,7 @@ func (s *mcpServer) handleRequest(request mcpRPCRequest) (any, *mcpRPCError) {
 		tools = append(tools, mcpSpawnToolDefs()...)
 		tools = append(tools, mcpPlanToolDefs()...)
 		tools = append(tools, mcpTaskToolDefs()...)
+		tools = append(tools, mcpSliceToolDefs()...)
 		if s.withCodeintel {
 			tools = append(tools, mcpCodeintelToolDefs()...)
 			tools = append(tools, mcpGrepToolDefs()...)
@@ -617,6 +618,8 @@ func mcpDispatchAll(withCodeintel bool, name string, args map[string]any) (any, 
 		return mcpDispatchExecTool(name, args)
 	case strings.HasPrefix(name, "graft_spawn"):
 		return mcpDispatchSpawnTool(name, args)
+	case strings.HasPrefix(name, "graft_slice_"):
+		return mcpDispatchSliceTool(name, args)
 	case strings.HasPrefix(name, "graft_ci_"):
 		if !withCodeintel {
 			return nil, fmt.Errorf("unknown tool %q (code intelligence tools require --with-codeintel)", name)
