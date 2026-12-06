@@ -438,3 +438,70 @@ def authorize(tok):
 		t.Fatalf("py-consumer callers = %v, want [service.py:authorize:4]", pyImp.Callers)
 	}
 }
+
+func TestCheckCrossRepoSignatureLease(t *testing.T) {
+	provider := newTestRepoWithCommit(t, map[string]string{
+		"go.mod":         "module example.org/provider\n",
+		"api/api.go":     "package api\nfunc Format() string { return \"api\" }\nfunc local() string { return Format() }\n",
+		"other/other.go": "package other\nfunc Format() string { return \"other\" }\n",
+	})
+	consumer := t.TempDir()
+	for file, content := range map[string]string{
+		"go.mod":  "module example.org/consumer\n",
+		"main.go": "package main\nimport (\n \"example.org/provider/api\"\n \"example.org/provider/other\"\n)\nfunc useAPI() string { return api.Format() }\nfunc useOther() string { return other.Format() }\n",
+	} {
+		if err := os.WriteFile(filepath.Join(consumer, file), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	workspaces := map[string]string{"api-provider": provider.RootDir, "consumer": consumer}
+	const entityKey = "api-provider::api/api.go::decl:function_declaration::Format:0"
+
+	impact, err := CheckCrossRepoSignatureLease(workspaces, entityKey, LeaseModeSignatureEdit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !impact.RequiresContractSignOff || len(impact.AffectedRepos) != 1 || impact.AffectedRepos[0] != "consumer" {
+		t.Fatalf("signature lease impact: %+v", impact)
+	}
+	if len(impact.Callers) != 1 || impact.Callers[0].Entity != "useAPI" || impact.Callers[0].SourceRepo != "api-provider" {
+		t.Fatalf("signature lease callers: %+v", impact.Callers)
+	}
+
+	for _, tc := range []struct {
+		name, key string
+		mode      LeaseMode
+	}{
+		{"body edit", entityKey, LeaseModeBodyEdit},
+		{"local only", "decl:function_declaration::local:0", LeaseModeSignatureEdit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			impact, err := CheckCrossRepoSignatureLease(workspaces, tc.key, tc.mode)
+			if err != nil || impact.RequiresContractSignOff || len(impact.Callers) != 0 || len(impact.AffectedRepos) != 0 {
+				t.Fatalf("unexpected cross-repo impact: %+v, %v", impact, err)
+			}
+		})
+	}
+}
+
+func TestCheckCrossRepoSignatureLeaseTypeScript(t *testing.T) {
+	provider := newTestRepoWithCommit(t, map[string]string{
+		"format.ts": "export function formatBadge(id: string): string { return id; }\n",
+	})
+	consumer := t.TempDir()
+	if err := os.WriteFile(filepath.Join(consumer, "render.ts"), []byte(
+		"import { formatBadge } from \"@acme/provider/format\";\nexport function render(id: string) { return formatBadge(id); }\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	impact, err := CheckCrossRepoSignatureLease(
+		map[string]string{"provider": provider.RootDir, "consumer": consumer},
+		"decl:export_statement::formatBadge:0", LeaseModeSignatureEdit,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !impact.RequiresContractSignOff || len(impact.Callers) != 1 || impact.Callers[0].Entity != "render" {
+		t.Fatalf("TypeScript signature lease impact: %+v", impact)
+	}
+}

@@ -58,6 +58,16 @@ func DefaultFetchConfig() FetchConfig {
 	}
 }
 
+// SyncPackSidecars transfers verified sidecars between local pack directories.
+// dstVectorsPath is the destination's primary index, if any.
+func SyncPackSidecars(srcPackDir, dstPackDir, dstVectorsPath string) error {
+	sidecars, err := readPackSidecars(srcPackDir)
+	if err != nil {
+		return err
+	}
+	return importPackSidecars(dstPackDir, dstVectorsPath, sidecars)
+}
+
 // FetchIntoStore fetches all objects reachable from wants into the local store.
 //
 // It starts with batch negotiation, then guarantees closure by walking the

@@ -76,6 +76,21 @@ func mcpLiveToolDefs() []mcpTool {
 			},
 		},
 		{
+			Name:        "graft_coordd_integration_queue",
+			Description: "Show the integration ref and recent receipts, or integrate a mutually clean batch of agent drafts.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"action":     map[string]any{"type": "string", "enum": []string{"status", "run"}},
+					"target_ref": map[string]any{"type": "string", "description": "target branch or integration ref (default: main)"},
+					"dry_run":    map[string]any{"type": "boolean", "description": "build a candidate without publishing it or recording a receipt"},
+					"agents":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional agent IDs to include in a run"},
+				},
+				"required": []string{"action"},
+			},
+		},
+		{
 			Name:        "graft_coordd_sync_overlay_draft",
 			Description: "Materialize an agent's ephemeral overlay sandbox mutations into a pure object-store draft tree and update the coordd SpeculativeMergeMatrix, returning any newly detected pairwise collisions.",
 			InputSchema: map[string]any{
@@ -891,6 +906,9 @@ func (s *mcpServer) dispatchLiveTool(name string, args map[string]any) (bool, an
 	case "graft_coordd_sync_overlay_draft":
 		res, err := mcpToolCoorddSyncOverlayDraft(s.ensureLiveController(), args)
 		return true, res, err
+	case "graft_coordd_integration_queue":
+		res, err := mcpToolCoorddIntegrationQueue(s.ensureLiveController(), args)
+		return true, res, err
 	default:
 		return false, nil, nil
 	}
@@ -902,6 +920,8 @@ func mcpDispatchCoorddTool(name string, args map[string]any) (any, error) {
 		return mcpToolCoorddSpeculativeStatus(nil, args)
 	case "graft_coordd_sync_overlay_draft":
 		return mcpToolCoorddSyncOverlayDraft(nil, args)
+	case "graft_coordd_integration_queue":
+		return mcpToolCoorddIntegrationQueue(nil, args)
 	default:
 		return nil, fmt.Errorf("unknown coordd tool %q", name)
 	}
@@ -950,6 +970,68 @@ func openMCPCoorddRuntime(ctrl *mcpLiveController) (*repo.Repo, *coord.Coordinat
 	return openCoorddRuntimeWithRepoOpener(func(string) (*repo.Repo, error) {
 		return openRepo(ctrl.resolveRepoDir())
 	})
+}
+
+func mcpToolCoorddIntegrationQueue(ctrl *mcpLiveController, args map[string]any) (any, error) {
+	action := mcpArgString(args, "action")
+	if action != "status" && action != "run" {
+		return nil, fmt.Errorf("action must be status or run")
+	}
+	var opts coordd.IntegrationRunOptions
+	if raw, present := args["target_ref"]; present {
+		var ok bool
+		if opts.TargetRef, ok = raw.(string); !ok {
+			return nil, fmt.Errorf("target_ref must be a string")
+		}
+	}
+	if raw, present := args["dry_run"]; present {
+		var ok bool
+		if opts.DryRun, ok = raw.(bool); !ok {
+			return nil, fmt.Errorf("dry_run must be a boolean")
+		}
+	}
+	if raw, present := args["agents"]; present {
+		switch agents := raw.(type) {
+		case []string:
+			opts.Agents = agents
+		case []any:
+			for _, item := range agents {
+				agent, ok := item.(string)
+				if !ok {
+					return nil, fmt.Errorf("agents must contain only strings")
+				}
+				opts.Agents = append(opts.Agents, agent)
+			}
+		default:
+			return nil, fmt.Errorf("agents must be an array of strings")
+		}
+	}
+
+	r, _, err := openMCPCoorddRuntime(ctrl)
+	if err != nil {
+		return nil, err
+	}
+	if action == "status" {
+		return coordd.NewIntegrationQueue(r, nil, coordd.IntegrationQueueOptions{}).Status(opts.TargetRef)
+	}
+	var matrix *coordd.SpeculativeMergeMatrix
+	if ctrl != nil {
+		matrix = ctrl.attachedMatrix()
+	}
+	if matrix == nil || len(matrix.Snapshot().Agents) == 0 {
+		matrix = coordd.NewSpeculativeMergeMatrix(r, nil)
+		persisted, err := loadPersistedSpeculativeState(r.GraftDir)
+		if err != nil {
+			return nil, fmt.Errorf("read persisted draft matrix: %w", err)
+		}
+		if persisted != nil {
+			hydrateDraftsIntoMatrix(r, matrix, persisted.BaseTree, persisted.Drafts)
+		}
+		if err := evaluateDraftRefsIntoMatrix(r, matrix); err != nil {
+			return nil, err
+		}
+	}
+	return coordd.NewIntegrationQueue(r, matrix, coordd.IntegrationQueueOptions{}).Run(context.Background(), opts)
 }
 
 func mcpToolCoorddSpeculativeStatus(ctrl *mcpLiveController, args map[string]any) (any, error) {

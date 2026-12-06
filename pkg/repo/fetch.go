@@ -31,8 +31,8 @@ type FetchResult struct {
 // refs/remotes/<remoteName>/.
 //
 // For local-path remotes the source repository is opened directly and objects
-// are copied by walking the object graph. For HTTP remotes the existing
-// remote.Client + FetchIntoStore protocol is used.
+// are copied by walking the object graph, along with verified pack vector
+// sidecars. HTTP remotes use remote.Client and FetchIntoStore.
 func (r *Repo) Fetch(remoteName string) (*FetchResult, error) {
 	return r.FetchContext(context.Background(), remoteName)
 }
@@ -149,6 +149,10 @@ func (r *Repo) fetchFromLocal(_ context.Context, remoteName, path string, result
 		written += n
 	}
 	result.ObjectCount = written
+
+	if err := remote.SyncPackSidecars(srcRepo.VectorPackDir(), r.VectorPackDir(), r.VectorsIndexPath()); err != nil {
+		return fmt.Errorf("fetch: sync vector sidecars: %w", err)
+	}
 
 	// Update tracking refs.
 	for refName, h := range srcRefs {
