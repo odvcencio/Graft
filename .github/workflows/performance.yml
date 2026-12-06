@@ -71,7 +71,7 @@ jobs:
           scripts/bench-artifacts.sh "$RUNNER_TEMP/performance/${{ matrix.profile }}/bench"
 
       - name: Upload performance artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: graft-performance-${{ matrix.profile }}-${{ github.run_id }}
           path: ${{ runner.temp }}/performance/${{ matrix.profile }}
