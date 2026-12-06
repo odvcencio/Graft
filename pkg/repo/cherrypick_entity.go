@@ -22,6 +22,7 @@ type CherryPickEntityResult struct {
 }
 
 type cherryPickFileState struct {
+	entry  TreeFileEntry
 	data   []byte
 	exists bool
 	mode   string
@@ -93,12 +94,17 @@ func (r *Repo) CherryPickEntity(selector string, targetHash object.Hash) (*Cherr
 		return nil, fmt.Errorf("cherry-pick entity: path %q does not exist at HEAD", relPath)
 	}
 
-	theirsData, err := buildSelectedEntityDeltaFile(relPath, selectorLabel, entityKey, baseState, targetState)
+	theirsData, theirsEL, baseEL, err := r.buildSelectedEntityDeltaFile(relPath, selectorLabel, entityKey, baseState, targetState)
 	if err != nil {
 		return nil, err
 	}
 
-	mergeResult, err := merge.MergeFiles(relPath, baseState.data, oursState.data, theirsData)
+	oursEL, err := r.extractCherryPickStateList(relPath, oursState)
+	if err != nil {
+		return nil, fmt.Errorf("cherry-pick entity: HEAD %w", err)
+	}
+
+	mergeResult, err := merge.MergeEntityLists(relPath, baseState.data, oursState.data, theirsData, baseEL, oursEL, theirsEL)
 	if err != nil {
 		return nil, fmt.Errorf("cherry-pick entity: merge %q: %w", selectorLabel, err)
 	}
@@ -163,42 +169,65 @@ func (r *Repo) fileStateAtCommit(commitHash object.Hash, commit *object.CommitOb
 		}, nil
 	}
 
+	fileEntry := TreeFileEntry{
+		Path:           relPath,
+		BlobHash:       entry.BlobHash,
+		EntityListHash: entry.EntityListHash,
+		Mode:           entry.Mode,
+	}
+	if persisted, ok, pErr := r.ReadPersistedEntityList(fileEntry); pErr == nil && ok {
+		return cherryPickFileState{
+			entry:  fileEntry,
+			data:   persisted.Source,
+			exists: true,
+			mode:   normalizeFileMode(entry.Mode),
+		}, nil
+	}
+
 	blob, err := r.Store.ReadBlob(entry.BlobHash)
 	if err != nil {
 		return cherryPickFileState{}, fmt.Errorf("cherry-pick entity: read blob %s (%s): %w", entry.BlobHash, relPath, err)
 	}
 
 	return cherryPickFileState{
+		entry:  fileEntry,
 		data:   blob.Data,
 		exists: true,
 		mode:   normalizeFileMode(entry.Mode),
 	}, nil
 }
 
-func buildSelectedEntityDeltaFile(
+func (r *Repo) buildSelectedEntityDeltaFile(
 	path, selectorLabel, entityKey string,
 	baseState, targetState cherryPickFileState,
-) ([]byte, error) {
-	baseList, baseMap, err := extractEntityListAndMap(path, baseState)
+) ([]byte, *entity.EntityList, *entity.EntityList, error) {
+	baseList, _, err := r.extractEntityListAndMap(path, baseState)
 	if err != nil {
-		return nil, fmt.Errorf("cherry-pick entity: parent %w", err)
+		return nil, nil, nil, fmt.Errorf("cherry-pick entity: parent %w", err)
 	}
-	_, targetMap, err := extractEntityListAndMap(path, targetState)
+	targetList, _, err := r.extractEntityListAndMap(path, targetState)
 	if err != nil {
-		return nil, fmt.Errorf("cherry-pick entity: target %w", err)
+		return nil, nil, nil, fmt.Errorf("cherry-pick entity: target %w", err)
 	}
+	// When selecting a parent declaration, collapse any sub-chunks under entityKey
+	// on both parent and target so the full declaration body is cherry-picked.
+	collapseKeys := map[string]bool{entityKey: true}
+	baseList = entity.CollapseSubChunks(baseList, collapseKeys)
+	targetList = entity.CollapseSubChunks(targetList, collapseKeys)
+	baseMap := entity.BuildEntityMap(baseList)
+	targetMap := entity.BuildEntityMap(targetList)
 
 	baseEnt, inBase := baseMap[entityKey]
 	targetEnt, inTarget := targetMap[entityKey]
 
 	if !inBase && !inTarget {
-		return nil, fmt.Errorf("%w: %s (not found in target commit or its parent)", ErrEntityNotFound, selectorLabel)
+		return nil, nil, nil, fmt.Errorf("%w: %s (not found in target commit or its parent)", ErrEntityNotFound, selectorLabel)
 	}
 	if !inBase && inTarget {
-		return nil, fmt.Errorf("cherry-pick entity: %q was added in target commit; additions are ambiguous", selectorLabel)
+		return nil, nil, nil, fmt.Errorf("cherry-pick entity: %q was added in target commit; additions are ambiguous", selectorLabel)
 	}
 	if inBase && inTarget && baseEnt.BodyHash == targetEnt.BodyHash {
-		return nil, fmt.Errorf("cherry-pick entity: target commit does not change %q", selectorLabel)
+		return nil, nil, nil, fmt.Errorf("cherry-pick entity: target commit does not change %q", selectorLabel)
 	}
 
 	rebased := &entity.EntityList{
@@ -216,25 +245,35 @@ func buildSelectedEntityDeltaFile(
 		}
 		applied = true
 		if !inTarget {
-			// Entity deleted in target commit.
 			continue
 		}
 
 		updated := ent
 		updated.Body = append([]byte(nil), targetEnt.Body...)
+		updated.Signature = targetEnt.Signature
 		updated.ComputeHash()
 		rebased.Entities = append(rebased.Entities, updated)
 	}
 	if !applied {
-		return nil, fmt.Errorf("cherry-pick entity: %q is ambiguous in parent commit", selectorLabel)
+		return nil, nil, nil, fmt.Errorf("cherry-pick entity: %q is ambiguous in parent commit", selectorLabel)
 	}
 
-	return entity.Reconstruct(rebased), nil
+	reconstructed := entity.Reconstruct(rebased)
+	rebased.Source = reconstructed
+	return reconstructed, rebased, baseList, nil
 }
 
-func extractEntityListAndMap(path string, state cherryPickFileState) (*entity.EntityList, map[string]*entity.Entity, error) {
+func (r *Repo) extractCherryPickStateList(path string, state cherryPickFileState) (*entity.EntityList, error) {
+	el, _, err := r.extractEntityListAndMap(path, state)
+	return el, err
+}
+
+func (r *Repo) extractEntityListAndMap(path string, state cherryPickFileState) (*entity.EntityList, map[string]*entity.Entity, error) {
 	if !state.exists {
 		return &entity.EntityList{Path: path}, map[string]*entity.Entity{}, nil
+	}
+	if persisted, ok, err := r.ReadPersistedEntityList(state.entry); err == nil && ok {
+		return persisted, entity.BuildEntityMap(persisted), nil
 	}
 
 	el, err := entity.Extract(path, state.data)

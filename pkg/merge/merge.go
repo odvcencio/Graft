@@ -48,16 +48,7 @@ type MergeResult struct {
 // MergeFiles performs a structural three-way merge of source files.
 // It extracts entities from base, ours, and theirs, matches them by identity,
 // resolves each entity's disposition, and reconstructs the merged output.
-//
-// Algorithm:
-//  1. Extract entities from base, ours, theirs via entity.Extract
-//  2. Match entities via MatchEntities
-//  3. For each matched entity, build a ResolvedEntity based on disposition
-//  4. Reconstruct output via Reconstruct
-//  5. Count stats and conflicts
 func MergeFiles(path string, base, ours, theirs []byte) (*MergeResult, error) {
-	// Structural merge is undefined for binary content. Use safe binary-level
-	// semantics instead of attempting parser-driven extraction.
 	if isBinaryContent(base) || isBinaryContent(ours) || isBinaryContent(theirs) {
 		return mergeBinaryFallback(base, ours, theirs), nil
 	}
@@ -66,15 +57,32 @@ func MergeFiles(path string, base, ours, theirs []byte) (*MergeResult, error) {
 	oursEL, oursErr := entity.Extract(path, ours)
 	theirsEL, theirsErr := entity.Extract(path, theirs)
 	if baseErr != nil || oursErr != nil || theirsErr != nil {
-		// If structural extraction fails (unsupported grammar or parse failure),
-		// fall back to line-level diff3 merge for text files.
 		return mergeTextFallback(base, ours, theirs), nil
 	}
-	if !hasDeclaration(baseEL) || !hasDeclaration(oursEL) || !hasDeclaration(theirsEL) {
-		// If any side has no declaration entities, structural matching becomes
-		// unreliable. Prefer a safe line-level three-way merge.
+	return MergeEntityLists(path, base, ours, theirs, baseEL, oursEL, theirsEL)
+}
+
+// MergeEntityLists performs a structural three-way merge using pre-extracted or
+// persisted EntityLists (avoiding redundant tree-sitter parses on base/ours/theirs
+// when v2 chunk objects are already in the repository store).
+func MergeEntityLists(path string, base, ours, theirs []byte, baseEL, oursEL, theirsEL *entity.EntityList) (*MergeResult, error) {
+	if isBinaryContent(base) || isBinaryContent(ours) || isBinaryContent(theirs) {
+		return mergeBinaryFallback(base, ours, theirs), nil
+	}
+	if baseEL == nil || oursEL == nil || theirsEL == nil {
 		return mergeTextFallback(base, ours, theirs), nil
 	}
+	if (len(base) > 0 && !hasDeclaration(baseEL)) || !hasDeclaration(oursEL) || !hasDeclaration(theirsEL) {
+		// If any non-empty side has no declaration entities, structural matching
+		// becomes unreliable. Prefer a safe line-level three-way merge.
+		return mergeTextFallback(base, ours, theirs), nil
+	}
+
+	// Normalize sub-chunk granularity across base/ours/theirs so a declaration
+	// crossing the 120-line/4KiB threshold on one side never produces duplicate
+	// sub-chunk insertions or header-only 3-way merges.
+	norm := entity.NormalizeSubChunkGranularity(baseEL, oursEL, theirsEL)
+	baseEL, oursEL, theirsEL = norm[0], norm[1], norm[2]
 
 	matches := MatchEntities(baseEL, oursEL, theirsEL)
 

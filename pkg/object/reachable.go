@@ -26,7 +26,7 @@ func (s *Store) ReachableSet(roots []Hash) (map[Hash]struct{}, error) {
 		if _, ok := out[h]; ok {
 			continue
 		}
-		if !s.Has(h) {
+		if !s.hasStoredObject(h) {
 			continue
 		}
 		out[h] = struct{}{}

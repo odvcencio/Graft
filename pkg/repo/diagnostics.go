@@ -331,6 +331,8 @@ func extractionDiagnosticRepair(code string) string {
 		return "rerun graft add with entity forcing when structural data-file tracking is required"
 	case "entity_extraction_failed":
 		return "inspect parser support for this language and rerun graft add after fixing the source or upgrading graft"
+	case "entity_extraction_stopped_early":
+		return "simplify pathological nesting or split the file so tree-sitter completes within its parse budget"
 	default:
 		return ""
 	}

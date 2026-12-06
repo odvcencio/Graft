@@ -81,6 +81,7 @@ func newRootCmd() *cobra.Command {
 	root.AddCommand(newArchiveCmd())
 	root.AddCommand(newReleaseCmd())
 	root.AddCommand(newModuleCmd())
+	root.AddCommand(newMigrateCmd())
 	root.AddCommand(newRepairCmd())
 	root.AddCommand(newWorkonCmd())
 	root.AddCommand(newCoordCmd())

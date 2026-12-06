@@ -34,6 +34,17 @@ type Store struct {
 	packIdxCache map[string]packIndexCacheEntry
 	// packIdxOrder tracks insertion order for cache eviction.
 	packIdxOrder []string
+
+	// chunkBlobsMu guards the deduplicated chunk-backed blob manifest
+	// (BlobHash -> EntityListHash) used in RepositoryFormatVersion >= 2.
+	chunkBlobsMu         sync.Mutex
+	chunkBlobs           map[Hash]Hash
+	chunkBlobsPendingAdd map[Hash]Hash
+	chunkBlobsPendingDel map[Hash]struct{}
+	chunkBlobsModTime    int64
+	chunkBlobsLoaded     bool
+	chunkBlobsDirty      bool
+	chunkBlobBatchDepth  int
 }
 
 // NewStore creates a Store rooted at the given directory. The objects/
@@ -47,12 +58,16 @@ func (s *Store) objectPath(h Hash) string {
 	return filepath.Join(s.root, "objects", string(h[:2]), string(h[2:]))
 }
 
-// Has reports whether the store contains an object with the given hash.
+// Has reports whether the store contains an object with the given hash
+// (either directly as a loose/packed object or as a chunk-backed blob).
 func (s *Store) Has(h Hash) bool {
 	if _, err := os.Stat(s.objectPath(h)); err == nil {
 		return true
 	}
-	return s.hasInPacks(h)
+	if s.hasInPacks(h) {
+		return true
+	}
+	return s.HasChunkBackedBlob(h)
 }
 
 // Write stores an object and returns its content hash. The on-disk format
@@ -68,8 +83,8 @@ func (s *Store) Write(objType ObjectType, data []byte) (Hash, error) {
 
 	h := HashObject(objType, data)
 
-	// Fast path: already exists.
-	if s.Has(h) {
+	// Fast path: already exists physically (or as a chunk-backed blob when writing TypeBlob).
+	if s.hasStoredObject(h) || (objType == TypeBlob && s.HasChunkBackedBlob(h)) {
 		return h, nil
 	}
 
@@ -110,6 +125,8 @@ func (s *Store) Write(objType ObjectType, data []byte) (Hash, error) {
 }
 
 // Read retrieves an object by hash, returning its type and raw content.
+// For deduplicated v2 repositories, blobs backed by an EntityListObj are
+// reconstructed deterministically and SHA-256 verified on demand.
 func (s *Store) Read(h Hash) (ObjectType, []byte, error) {
 	objType, content, err := s.readLoose(h)
 	if err == nil {
@@ -119,7 +136,18 @@ func (s *Store) Read(h Hash) (ObjectType, []byte, error) {
 		return "", nil, err
 	}
 
-	return s.readFromPacks(h)
+	objType, content, packErr := s.readFromPacks(h)
+	if packErr == nil {
+		return objType, content, nil
+	}
+	if elHash, ok := s.LookupChunkBackedBlob(h); ok {
+		reconstructed, recErr := s.reconstructBlobFromEntityList(h, elHash)
+		if recErr != nil {
+			return "", nil, recErr
+		}
+		return TypeBlob, reconstructed, nil
+	}
+	return "", nil, packErr
 }
 
 func (s *Store) readLoose(h Hash) (ObjectType, []byte, error) {
@@ -264,9 +292,19 @@ func (s *Store) ReadEntity(h Hash) (*EntityObj, error) {
 	return UnmarshalEntity(data)
 }
 
-// WriteEntityList serializes and stores an EntityListObj.
+// WriteEntityList serializes and stores an EntityListObj. When el.BlobHash is
+// set, it also registers the chunk-backed blob mapping in chunk_blobs.idx.
 func (s *Store) WriteEntityList(el *EntityListObj) (Hash, error) {
-	return s.Write(TypeEntityList, MarshalEntityList(el))
+	h, err := s.Write(TypeEntityList, MarshalEntityList(el))
+	if err != nil {
+		return "", err
+	}
+	if el.BlobHash != "" {
+		if regErr := s.RegisterChunkBlob(el.BlobHash, h); regErr != nil {
+			return "", regErr
+		}
+	}
+	return h, nil
 }
 
 // ReadEntityList reads and deserializes an EntityListObj.

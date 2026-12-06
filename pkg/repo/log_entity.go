@@ -348,22 +348,18 @@ func (r *Repo) commitTouchesEntity(commit *object.CommitObj, pathFilter, entityK
 			continue
 		}
 
-		beforeData, err := r.readBlobForEntry(before, hasBefore, p)
+		beforeList, ok, err := r.loadEntityListForLog(before, hasBefore, p)
 		if err != nil {
 			return false, err
 		}
-		afterData, err := r.readBlobForEntry(after, hasAfter, p)
-		if err != nil {
-			return false, err
-		}
-
-		beforeList, err := entity.Extract(p, beforeData)
-		if err != nil {
-			// Safe behavior: if extraction fails, skip this commit.
+		if !ok {
 			return false, nil
 		}
-		afterList, err := entity.Extract(p, afterData)
+		afterList, ok, err := r.loadEntityListForLog(after, hasAfter, p)
 		if err != nil {
+			return false, err
+		}
+		if !ok {
 			return false, nil
 		}
 
@@ -421,15 +417,23 @@ func changedCandidatePaths(beforeEntries, afterEntries map[string]TreeFileEntry,
 	return paths
 }
 
-func (r *Repo) readBlobForEntry(entry TreeFileEntry, exists bool, path string) ([]byte, error) {
+func (r *Repo) loadEntityListForLog(entry TreeFileEntry, exists bool, path string) (*entity.EntityList, bool, error) {
 	if !exists {
-		return []byte{}, nil
+		return &entity.EntityList{Path: path}, true, nil
+	}
+	entry.Path = path
+	if persisted, ok, err := r.ReadPersistedEntityList(entry); err == nil && ok {
+		return persisted, true, nil
 	}
 	blob, err := r.Store.ReadBlob(entry.BlobHash)
 	if err != nil {
-		return nil, fmt.Errorf("log by entity: read blob %s (%s): %w", entry.BlobHash, path, err)
+		return nil, false, fmt.Errorf("log by entity: read blob %s (%s): %w", entry.BlobHash, path, err)
 	}
-	return blob.Data, nil
+	el, err := entity.Extract(path, blob.Data)
+	if err != nil {
+		return nil, false, nil
+	}
+	return el, true, nil
 }
 
 func entityChangedForKey(beforeList, afterList *entity.EntityList, key string) bool {

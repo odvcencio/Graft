@@ -101,6 +101,13 @@ func UnmarshalTag(data []byte) (*TagObj, error) {
 // EntityObj
 // ---------------------------------------------------------------------------
 
+func sanitizeHeaderLineValue(s string) string {
+	if !strings.ContainsAny(s, "\r\n") {
+		return s
+	}
+	return strings.Join(strings.Fields(s), " ")
+}
+
 // MarshalEntity serializes an EntityObj to a deterministic text format:
 //
 //	kind X
@@ -108,16 +115,53 @@ func UnmarshalTag(data []byte) (*TagObj, error) {
 //	declkind Z
 //	receiver R
 //	bodyhash H
+//	[optional v2 chunk metadata headers]
 //
 //	<body bytes>
 func MarshalEntity(e *EntityObj) []byte {
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "version %s\n", objectSerializationVersion)
-	fmt.Fprintf(&buf, "kind %s\n", e.Kind)
-	fmt.Fprintf(&buf, "name %s\n", e.Name)
-	fmt.Fprintf(&buf, "declkind %s\n", e.DeclKind)
-	fmt.Fprintf(&buf, "receiver %s\n", e.Receiver)
+	fmt.Fprintf(&buf, "kind %s\n", sanitizeHeaderLineValue(e.Kind))
+	fmt.Fprintf(&buf, "name %s\n", sanitizeHeaderLineValue(e.Name))
+	fmt.Fprintf(&buf, "declkind %s\n", sanitizeHeaderLineValue(e.DeclKind))
+	fmt.Fprintf(&buf, "receiver %s\n", sanitizeHeaderLineValue(e.Receiver))
 	fmt.Fprintf(&buf, "bodyhash %s\n", string(e.BodyHash))
+	if e.IdentityKey != "" {
+		fmt.Fprintf(&buf, "identity_key %s\n", sanitizeHeaderLineValue(e.IdentityKey))
+	}
+	if e.HasOrdinal || e.Ordinal != 0 {
+		fmt.Fprintf(&buf, "ordinal %d\n", e.Ordinal)
+	}
+	if e.Signature != "" {
+		fmt.Fprintf(&buf, "signature %s\n", sanitizeHeaderLineValue(e.Signature))
+	}
+	if e.SignatureHash != "" {
+		fmt.Fprintf(&buf, "signature_hash %s\n", sanitizeHeaderLineValue(e.SignatureHash))
+	}
+	if e.SkeletonHash != "" {
+		fmt.Fprintf(&buf, "skeleton_hash %s\n", sanitizeHeaderLineValue(e.SkeletonHash))
+	}
+	if e.ParentKey != "" {
+		fmt.Fprintf(&buf, "parent_key %s\n", sanitizeHeaderLineValue(e.ParentKey))
+	}
+	if e.SubChunkKind != "" {
+		fmt.Fprintf(&buf, "subchunk_kind %s\n", sanitizeHeaderLineValue(e.SubChunkKind))
+	}
+	if e.SubChunkLabel != "" {
+		fmt.Fprintf(&buf, "subchunk_label %s\n", sanitizeHeaderLineValue(e.SubChunkLabel))
+	}
+	if e.PrevEntityKey != "" {
+		fmt.Fprintf(&buf, "prev_key %s\n", sanitizeHeaderLineValue(e.PrevEntityKey))
+	}
+	if e.NextEntityKey != "" {
+		fmt.Fprintf(&buf, "next_key %s\n", sanitizeHeaderLineValue(e.NextEntityKey))
+	}
+	if e.StartLine > 0 {
+		fmt.Fprintf(&buf, "start_line %d\n", e.StartLine)
+	}
+	if e.EndLine > 0 {
+		fmt.Fprintf(&buf, "end_line %d\n", e.EndLine)
+	}
 	buf.WriteByte('\n')
 	buf.Write(e.Body)
 	return buf.Bytes()
@@ -160,6 +204,37 @@ func UnmarshalEntity(data []byte) (*EntityObj, error) {
 			e.Receiver = val
 		case "bodyhash":
 			e.BodyHash = Hash(val)
+		case "identity_key":
+			e.IdentityKey = val
+		case "ordinal":
+			if ord, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
+				e.Ordinal = ord
+				e.HasOrdinal = true
+			}
+		case "signature":
+			e.Signature = val
+		case "signature_hash":
+			e.SignatureHash = val
+		case "skeleton_hash":
+			e.SkeletonHash = val
+		case "parent_key":
+			e.ParentKey = val
+		case "subchunk_kind":
+			e.SubChunkKind = val
+		case "subchunk_label":
+			e.SubChunkLabel = val
+		case "prev_key":
+			e.PrevEntityKey = val
+		case "next_key":
+			e.NextEntityKey = val
+		case "start_line":
+			if ln, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
+				e.StartLine = ln
+			}
+		case "end_line":
+			if ln, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
+				e.EndLine = ln
+			}
 		default:
 			// Skip unknown keys for forward compatibility.
 			continue
@@ -185,6 +260,12 @@ func MarshalEntityList(el *EntityListObj) []byte {
 	fmt.Fprintf(&buf, "version %s\n", objectSerializationVersion)
 	fmt.Fprintf(&buf, "language %s\n", el.Language)
 	fmt.Fprintf(&buf, "path %s\n", el.Path)
+	if el.BlobHash != "" {
+		fmt.Fprintf(&buf, "blobhash %s\n", string(el.BlobHash))
+	}
+	if el.HasSyntaxErrors {
+		fmt.Fprintf(&buf, "syntax_errors true\n")
+	}
 	if len(el.Diagnostics) > 0 {
 		data, err := json.Marshal(el.Diagnostics)
 		if err == nil {
@@ -222,6 +303,10 @@ func UnmarshalEntityList(data []byte) (*EntityListObj, error) {
 			el.Language = val
 		case "path":
 			el.Path = val
+		case "blobhash":
+			el.BlobHash = Hash(strings.TrimSpace(val))
+		case "syntax_errors":
+			el.HasSyntaxErrors = strings.TrimSpace(val) == "true"
 		case "diagnostics":
 			data, err := base64.StdEncoding.DecodeString(val)
 			if err != nil {
