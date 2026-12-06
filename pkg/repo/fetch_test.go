@@ -1,11 +1,14 @@
 package repo
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/odvcencio/graft/pkg/object"
+	"github.com/odvcencio/graft/pkg/tqindex"
 )
 
 // initRepoWithCommit creates a temp repo, writes a file, stages it, and
@@ -417,6 +420,92 @@ func TestFetch_LocalRegistersChunkBackedBlobsFormatV2(t *testing.T) {
 	integrity := reopened.VerifyIntegrity()
 	if !integrity.OK {
 		t.Fatalf("VerifyIntegrity failed after local v2 fetch: %+v", integrity.Diagnostics)
+	}
+}
+
+func TestFetch_LocalSidecarSemanticSearch(t *testing.T) {
+	src, commitHash := initRepoWithCommit(t, "oauth.go", []byte(`package app
+
+func VerifyOAuthSignature(token string, key []byte) error {
+	return validateJWTOAuthClaims(token, key)
+}
+`), "add OAuth signature verification")
+	summary, err := src.GC()
+	if err != nil || summary.PackFile == "" {
+		t.Fatalf("GC did not create a pack: %v, %v", summary, err)
+	}
+	name := strings.TrimSuffix(summary.PackFile, ".pack") + ".gtqv"
+	packed, err := os.ReadFile(filepath.Join(src.VectorPackDir(), name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(src.VectorsIndexPath()); err != nil {
+		t.Fatal(err)
+	}
+
+	dst, err := Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.SetRemote("origin", src.RootDir); err != nil {
+		t.Fatal(err)
+	}
+	result, err := dst.Fetch("origin")
+	if err != nil || result.ObjectCount == 0 {
+		t.Fatalf("initial fetch = %v, error %v", result, err)
+	}
+	if h, err := dst.ResolveRef("refs/remotes/origin/heads/main"); err != nil || h != commitHash {
+		t.Fatalf("tracking ref = %q, error %v, want %q", h, err, commitHash)
+	}
+	dstSidecar := filepath.Join(dst.VectorPackDir(), name)
+	if got, err := os.ReadFile(dstSidecar); err != nil || !bytes.Equal(got, packed) {
+		t.Fatalf("fetched sidecar bytes differ from source, error %v", err)
+	}
+	idx, err := dst.OpenVectorIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx.PrimaryLen() != 0 || idx.SidecarLen() != 1 {
+		t.Fatalf("primary vectors = %d, sidecar vectors = %d, want 0 and 1", idx.PrimaryLen(), idx.SidecarLen())
+	}
+	// Index.Search embeds the query and searches existing records without backfilling chunks.
+	hits, err := idx.Search(t.Context(), "verify oauth jwt signature claims", tqindex.NewStructuralEmbedder(), tqindex.SearchOptions{TopK: 1})
+	if err != nil || len(hits) != 1 || hits[0].Path != "oauth.go" || !dst.Store.Has(hits[0].ChunkHash) {
+		t.Fatalf("semantic search = %+v, error %v, want fetched oauth.go chunk", hits, err)
+	}
+	if _, err := os.Stat(dst.VectorsIndexPath()); !os.IsNotExist(err) {
+		t.Fatalf("fetch or search wrote a primary index: %v", err)
+	}
+
+	if err := os.Remove(dstSidecar); err != nil {
+		t.Fatal(err)
+	}
+	result, err = dst.Fetch("origin")
+	if err != nil || result.ObjectCount != 0 || len(result.UpdatedRefs) != 0 {
+		t.Fatalf("up-to-date fetch = %v, error %v", result, err)
+	}
+	if got, err := os.ReadFile(dstSidecar); err != nil || !bytes.Equal(got, packed) {
+		t.Fatalf("up-to-date fetch did not restore the missing sidecar, error %v", err)
+	}
+}
+
+func TestFetch_LocalRejectsCorruptSidecarBeforeUpdatingRefs(t *testing.T) {
+	dst, src, _ := setupRemotePair(t)
+	if err := os.MkdirAll(src.VectorPackDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	name := "pack-corrupt.gtqv"
+	if err := os.WriteFile(filepath.Join(src.VectorPackDir(), name), []byte("invalid GTQV"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.Fetch("origin"); err == nil || !strings.Contains(err.Error(), name) {
+		t.Fatalf("fetch error = %v, want rejection of %s", err, name)
+	}
+	if _, err := dst.ResolveRef("refs/remotes/origin/heads/main"); err == nil {
+		t.Fatal("failed fetch advanced a tracking ref")
+	}
+	if _, err := os.Stat(filepath.Join(dst.VectorPackDir(), name)); !os.IsNotExist(err) {
+		t.Fatalf("failed fetch installed a corrupt sidecar: %v", err)
 	}
 }
 
