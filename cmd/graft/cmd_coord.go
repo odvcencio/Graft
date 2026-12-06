@@ -54,6 +54,7 @@ func newCoordCmd() *cobra.Command {
 	cmd.AddCommand(newCoordSessionsCmd(&jsonFlag))
 	cmd.AddCommand(newCoordPresenceCmd(&jsonFlag))
 	cmd.AddCommand(newCoordReadingCmd(&jsonFlag))
+	cmd.AddCommand(newCoordDecomposeCmd(&jsonFlag))
 
 	return cmd
 }
