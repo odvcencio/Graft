@@ -24,6 +24,9 @@ func newSSHCommitSigner(keyPath string) (repo.CommitSigner, string, error) {
 
 func resolveSigningKeyPath(path string) (string, error) {
 	path = strings.TrimSpace(path)
+	if path == "" {
+		path = strings.TrimSpace(os.Getenv("GRAFT_SIGNING_KEY"))
+	}
 	if path != "" {
 		expanded, err := expandUserPath(path)
 		if err != nil {

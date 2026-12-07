@@ -190,8 +190,8 @@ func newCommitCmd() *cobra.Command {
 
 	cmd.Flags().StringVarP(&message, "message", "m", "", "commit message")
 	cmd.Flags().StringVar(&author, "author", "", "override author (default: from config)")
-	cmd.Flags().BoolVar(&sign, "sign", false, "sign commit with SSH private key")
-	cmd.Flags().StringVar(&signKey, "sign-key", "", "path to SSH private key (defaults to ~/.ssh/id_ed25519, id_ecdsa, id_rsa)")
+	cmd.Flags().BoolVarP(&sign, "sign", "S", false, "sign commit with PQC (ML-DSA-65) or SSH private key")
+	cmd.Flags().StringVar(&signKey, "sign-key", "", "path to PQC or SSH private key (defaults to GRAFT_SIGNING_KEY, ~/.graft/id_pqc, ~/.ssh/id_ed25519)")
 	cmd.Flags().BoolVar(&noSign, "no-sign", false, "disable auto-signing even if configured")
 	cmd.Flags().BoolVar(&amend, "amend", false, "replace the tip of the current branch by creating a new commit")
 
