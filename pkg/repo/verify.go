@@ -8,29 +8,32 @@ import (
 	"strings"
 
 	"github.com/odvcencio/graft/pkg/object"
+	"github.com/odvcencio/graft/pkg/pqc"
 	"golang.org/x/crypto/ssh"
 )
 
 // VerificationResult holds the result of verifying a single commit's signature.
 type VerificationResult struct {
-	CommitHash object.Hash
-	Valid      bool
-	SignerKey  string // public key fingerprint or identifier
-	Algorithm  string // signature algorithm (e.g., "ssh-ed25519")
-	Error      string // error message if verification failed
-	Unsigned   bool   // true if commit has no signature
+	CommitHash       object.Hash
+	Valid            bool
+	QuantumResistant bool   // true when verified with pqcsig-v1 (FIPS 204 ML-DSA-65 + Ed25519)
+	SignerKey        string // public key fingerprint or identifier
+	Algorithm        string // signature algorithm (e.g., "hybrid-ed25519-mldsa65", "ssh-ed25519")
+	Error            string // error message if verification failed
+	Unsigned         bool   // true if commit has no signature
 }
 
 // TagVerificationResult holds the result of verifying a tag signature.
 type TagVerificationResult struct {
-	TagName    string
-	TagHash    object.Hash
-	TargetHash object.Hash
-	Valid      bool
-	SignerKey  string
-	Algorithm  string
-	Error      string
-	Unsigned   bool
+	TagName          string
+	TagHash          object.Hash
+	TargetHash       object.Hash
+	Valid            bool
+	QuantumResistant bool
+	SignerKey        string
+	Algorithm        string
+	Error            string
+	Unsigned         bool
 }
 
 // VerifyCommitSignature verifies a single commit's signature. It reads the
@@ -48,6 +51,20 @@ func (r *Repo) VerifyCommitSignature(commitHash object.Hash) (*VerificationResul
 
 	if commit.Signature == "" {
 		result.Unsigned = true
+		return result, nil
+	}
+
+	if pqc.IsPQCSignature(commit.Signature) {
+		result.Algorithm = pqc.HybridAlgorithm
+		payload := object.CommitSigningPayload(commit)
+		pub, err := pqc.Verify(payload, commit.Signature)
+		if err != nil {
+			result.Error = fmt.Sprintf("verification failed: %v", err)
+			return result, nil
+		}
+		result.Valid = true
+		result.QuantumResistant = true
+		result.SignerKey = pub.Fingerprint()
 		return result, nil
 	}
 
@@ -137,6 +154,30 @@ func (r *Repo) verifyTagSignature(name string, signers map[string][]byte, requir
 	signature := object.TagSignature(tag.Data)
 	if signature == "" {
 		result.Unsigned = true
+		return result, nil
+	}
+
+	if pqc.IsPQCSignature(signature) {
+		result.Algorithm = pqc.HybridAlgorithm
+		payload := object.TagSigningPayload(tag.Data)
+		pub, err := pqc.Verify(payload, signature)
+		if err != nil {
+			result.Error = fmt.Sprintf("verification failed: %v", err)
+			return result, nil
+		}
+		if requireAllowedSigner {
+			allowed, signerName := signatureAllowedPQC(pub, signers)
+			if !allowed {
+				result.Error = "signature valid but key not in allowed signers"
+				result.SignerKey = pub.Fingerprint()
+				return result, nil
+			}
+			result.SignerKey = signerName
+		} else {
+			result.SignerKey = pub.Fingerprint()
+		}
+		result.Valid = true
+		result.QuantumResistant = true
 		return result, nil
 	}
 
@@ -275,6 +316,26 @@ func VerifyCommitAgainstAllowedSigners(commit *object.CommitObj, signers map[str
 		return result, nil
 	}
 
+	if pqc.IsPQCSignature(commit.Signature) {
+		result.Algorithm = pqc.HybridAlgorithm
+		payload := object.CommitSigningPayload(commit)
+		pub, err := pqc.Verify(payload, commit.Signature)
+		if err != nil {
+			result.Error = fmt.Sprintf("verification failed: %v", err)
+			return result, nil
+		}
+		allowed, signerName := signatureAllowedPQC(pub, signers)
+		if allowed {
+			result.Valid = true
+			result.QuantumResistant = true
+			result.SignerKey = signerName
+			return result, nil
+		}
+		result.Error = "signature valid but key not in allowed signers"
+		result.SignerKey = pub.Fingerprint()
+		return result, nil
+	}
+
 	// Parse signature.
 	parts := strings.SplitN(commit.Signature, ":", 4)
 	if len(parts) != 4 {
@@ -323,6 +384,25 @@ func VerifyCommitAgainstAllowedSigners(commit *object.CommitObj, signers map[str
 	result.Error = "signature valid but key not in allowed signers"
 	result.SignerKey = ssh.FingerprintSHA256(sigPubKey)
 	return result, nil
+}
+
+func signatureAllowedPQC(pub *pqc.HybridPublicKey, signers map[string][]byte) (bool, string) {
+	if pub == nil {
+		return false, ""
+	}
+	for email, authKeyLine := range signers {
+		if !pqc.IsAuthorizedPQCKey(authKeyLine) {
+			continue
+		}
+		allowedPub, err := pqc.ParsePublicKeyAuthorized(authKeyLine)
+		if err != nil {
+			continue
+		}
+		if pub.Equal(allowedPub) {
+			return true, email
+		}
+	}
+	return false, ""
 }
 
 func signatureAllowed(pubKeyData []byte, signers map[string][]byte) (bool, string) {

@@ -15,7 +15,7 @@ func newSSHCommitSigner(keyPath string) (repo.CommitSigner, string, error) {
 		return nil, "", err
 	}
 
-	signer, err := repo.NewSSHSigner(resolvedPath)
+	signer, err := repo.NewSigner(resolvedPath)
 	if err != nil {
 		return nil, "", err
 	}
@@ -37,6 +37,7 @@ func resolveSigningKeyPath(path string) (string, error) {
 		return "", fmt.Errorf("resolve home dir: %w", err)
 	}
 	candidates := []string{
+		filepath.Join(home, ".graft", "id_pqc"),
 		filepath.Join(home, ".ssh", "id_ed25519"),
 		filepath.Join(home, ".ssh", "id_ecdsa"),
 		filepath.Join(home, ".ssh", "id_rsa"),
@@ -46,7 +47,7 @@ func resolveSigningKeyPath(path string) (string, error) {
 			return candidate, nil
 		}
 	}
-	return "", fmt.Errorf("no default SSH private key found in ~/.ssh (id_ed25519, id_ecdsa, id_rsa)")
+	return "", fmt.Errorf("no default signing key found (~/.graft/id_pqc or ~/.ssh/id_ed25519)")
 }
 
 func expandUserPath(path string) (string, error) {

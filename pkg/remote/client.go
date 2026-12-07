@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/odvcencio/graft/pkg/object"
+	"github.com/odvcencio/graft/pkg/pqc"
 	"github.com/odvcencio/graft/pkg/userconfig"
 )
 
@@ -243,7 +244,8 @@ func NewClientWithOptions(remoteURL string, opts ClientOptions) (*Client, error)
 	return &Client{
 		endpoint: endpoint,
 		httpClient: &http.Client{
-			Timeout: opts.Timeout,
+			Timeout:   opts.Timeout,
+			Transport: pqc.NewHTTPRoundTripper(),
 		},
 		token:       token,
 		user:        user,
