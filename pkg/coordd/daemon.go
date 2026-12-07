@@ -353,9 +353,6 @@ func (d *Daemon) RunOnce() ([]Event, error) {
 		current.LastSnapshotID = prev.LastSnapshotID
 	}
 
-	if err := SaveState(d.repo.GraftDir, current); err != nil {
-		return nil, err
-	}
 	for _, event := range events {
 		if err := AppendEvent(d.repo.GraftDir, event); err != nil {
 			return nil, err
@@ -365,6 +362,9 @@ func (d *Daemon) RunOnce() ([]Event, error) {
 				return nil, err
 			}
 		}
+	}
+	if err := SaveState(d.repo.GraftDir, current); err != nil {
+		return nil, err
 	}
 	return events, nil
 }
@@ -444,7 +444,7 @@ func SaveSnapshot(graftDir string, snapshot *Snapshot) error {
 	if err != nil {
 		return fmt.Errorf("marshal snapshot: %w", err)
 	}
-	if err := os.WriteFile(SnapshotPath(graftDir, snapshot.ID), data, 0o644); err != nil {
+	if err := writeCoorddFileAtomic(SnapshotPath(graftDir, snapshot.ID), data, 0o644); err != nil {
 		return fmt.Errorf("write snapshot: %w", err)
 	}
 	return nil
@@ -513,7 +513,10 @@ func AppendEvent(graftDir string, event Event) error {
 		return fmt.Errorf("open event log: %w", err)
 	}
 	defer f.Close()
-	return writeEventJSONL(f, event)
+	if err := writeEventJSONL(f, event); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 func ListEvents(graftDir string, limit int) ([]Event, error) {
@@ -570,8 +573,50 @@ func SaveState(graftDir string, state *State) error {
 	if err != nil {
 		return fmt.Errorf("marshal coordd state: %w", err)
 	}
-	if err := os.WriteFile(StatePath(graftDir), data, 0o644); err != nil {
+	if err := writeCoorddFileAtomic(StatePath(graftDir), data, 0o644); err != nil {
 		return fmt.Errorf("write coordd state: %w", err)
+	}
+	return nil
+}
+
+func writeCoorddFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".coordd-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	return nil
 }

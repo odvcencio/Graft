@@ -193,7 +193,7 @@ func newVerifyPushLimitsCmd() *cobra.Command {
 }
 
 func verifyBranchSignatures(cmd *cobra.Command, r *repo.Repo, jsonFlag bool, requireSigned bool, requirePQC bool, allowedSignersPath string) error {
-	results, err := collectBranchSignatureResults(r, 100, allowedSignersPath)
+	results, err := collectBranchSignatureResults(r, 0, allowedSignersPath)
 	if err != nil {
 		return err
 	}
@@ -244,14 +244,13 @@ func collectSignatureResultsFromHash(r *repo.Repo, head object.Hash, limit int, 
 		return nil, err
 	}
 
-	commits, err := r.Log(head, limit)
+	hashes, err := r.WalkReachableCommits(head, limit)
 	if err != nil {
-		return nil, fmt.Errorf("verify branch: log: %w", err)
+		return nil, fmt.Errorf("verify branch: walk commits: %w", err)
 	}
 
-	results := make([]repo.VerificationResult, 0, len(commits))
-	current := head
-	for i := 0; i < len(commits); i++ {
+	results := make([]repo.VerificationResult, 0, len(hashes))
+	for _, current := range hashes {
 		commit, err := r.Store.ReadCommit(current)
 		if err != nil {
 			return nil, fmt.Errorf("verify branch: read commit %s: %w", current, err)
@@ -262,34 +261,23 @@ func collectSignatureResultsFromHash(r *repo.Repo, head object.Hash, limit int, 
 		}
 		result.CommitHash = current
 		results = append(results, *result)
-
-		if len(commits[i].Parents) == 0 {
-			break
-		}
-		current = commits[i].Parents[0]
 	}
 	return results, nil
 }
 
 func collectEmbeddedSignatureResultsFromHash(r *repo.Repo, head object.Hash, limit int) ([]repo.VerificationResult, error) {
-	commits, err := r.Log(head, limit)
+	hashes, err := r.WalkReachableCommits(head, limit)
 	if err != nil {
-		return nil, fmt.Errorf("verify branch: log: %w", err)
+		return nil, fmt.Errorf("verify branch: walk commits: %w", err)
 	}
 
-	results := make([]repo.VerificationResult, 0, len(commits))
-	current := head
-	for i := 0; i < len(commits); i++ {
+	results := make([]repo.VerificationResult, 0, len(hashes))
+	for _, current := range hashes {
 		vr, err := r.VerifyCommitSignature(current)
 		if err != nil {
 			return nil, err
 		}
 		results = append(results, *vr)
-
-		if len(commits[i].Parents) == 0 {
-			break
-		}
-		current = commits[i].Parents[0]
 	}
 	return results, nil
 }

@@ -25,7 +25,9 @@ type Repo struct {
 	statusBlobHasher  func([]byte) object.Hash
 
 	repositoryLockMu    sync.Mutex
+	repositoryLockCond  *sync.Cond
 	repositoryLock      *RepositoryLock
+	repositoryLockOwner uint64
 	repositoryLockDepth int
 
 	shallowOnce  sync.Once

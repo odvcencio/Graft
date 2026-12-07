@@ -91,6 +91,23 @@ func (r *Repo) worktreeAdd(path, branch string) (wtRepo *Repo, err error) {
 		return nil, err
 	}
 
+	// Require a fresh or empty destination directory so worktree add never
+	// overwrites unrelated user files.
+	if existingInfo, statErr := os.Lstat(absPath); statErr == nil {
+		if existingInfo.Mode()&os.ModeSymlink != 0 || !existingInfo.IsDir() {
+			return nil, fmt.Errorf("worktree add: destination %q already exists and is not an empty directory", absPath)
+		}
+		existingEntries, readErr := os.ReadDir(absPath)
+		if readErr != nil {
+			return nil, fmt.Errorf("worktree add: read destination %q: %w", absPath, readErr)
+		}
+		if len(existingEntries) > 0 {
+			return nil, fmt.Errorf("worktree add: destination %q is not empty", absPath)
+		}
+	} else if !os.IsNotExist(statErr) {
+		return nil, fmt.Errorf("worktree add: stat %q: %w", absPath, statErr)
+	}
+
 	// Create the worktree working directory.
 	if err := os.MkdirAll(absPath, 0o755); err != nil {
 		return nil, fmt.Errorf("worktree add: mkdir %q: %w", absPath, err)
@@ -146,18 +163,13 @@ func (r *Repo) worktreeAdd(path, branch string) (wtRepo *Repo, err error) {
 		return nil, fmt.Errorf("worktree add: flatten tree: %w", err)
 	}
 
-	// Write files to the worktree working directory.
+	// Write files to the worktree working directory using root-confined safe writes.
 	for _, f := range files {
-		absFilePath := filepath.Join(absPath, filepath.FromSlash(f.Path))
-		dir := filepath.Dir(absFilePath)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("worktree add: mkdir %q: %w", dir, err)
-		}
 		blob, err := wtRepo.Store.ReadBlob(f.BlobHash)
 		if err != nil {
 			return nil, fmt.Errorf("worktree add: read blob for %q: %w", f.Path, err)
 		}
-		if err := os.WriteFile(absFilePath, blob.Data, filePermFromMode(f.Mode)); err != nil {
+		if err := writeWorktreeFileSafe(absPath, f.Path, blob.Data, filePermFromMode(f.Mode)); err != nil {
 			return nil, fmt.Errorf("worktree add: write %q: %w", f.Path, err)
 		}
 	}
@@ -331,8 +343,27 @@ func (r *Repo) worktreeRemove(name string) (err error) {
 	}
 
 	if wtPath != "" {
-		if err := os.RemoveAll(wtPath); err != nil {
-			return fmt.Errorf("worktree remove: remove working directory %q: %w", wtPath, err)
+		// Verify reciprocal worktree ownership before removing wtPath so tampered
+		// or recycled paths cannot delete unrelated directories.
+		if info, statErr := os.Lstat(wtPath); statErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return fmt.Errorf("worktree remove: path %q is not a worktree directory", wtPath)
+			}
+			marker, readErr := os.ReadFile(filepath.Join(wtPath, ".graft"))
+			if readErr != nil {
+				return fmt.Errorf("worktree remove: refusing to delete %q: missing .graft worktree pointer (%w)", wtPath, readErr)
+			}
+			gotGitDir := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(marker)), "gitdir:"))
+			absGot, _ := filepath.Abs(gotGitDir)
+			absWant, _ := filepath.Abs(wtMetaDir)
+			if absGot == "" || absGot != absWant {
+				return fmt.Errorf("worktree remove: refusing to delete %q: .graft pointer %q does not match %q", wtPath, absGot, absWant)
+			}
+			if err := os.RemoveAll(wtPath); err != nil {
+				return fmt.Errorf("worktree remove: remove working directory %q: %w", wtPath, err)
+			}
+		} else if !os.IsNotExist(statErr) {
+			return fmt.Errorf("worktree remove: stat working directory %q: %w", wtPath, statErr)
 		}
 	}
 

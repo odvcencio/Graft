@@ -1,13 +1,16 @@
 package repo
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -44,22 +47,71 @@ type RepositoryLock struct {
 	path string
 }
 
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	line := buf[:n]
+	if idx := bytes.IndexByte(line, '\n'); idx >= 0 {
+		line = line[:idx]
+	}
+	// Format: "goroutine 123 [running]:"
+	const prefix = "goroutine "
+	if !bytes.HasPrefix(line, []byte(prefix)) {
+		return 0
+	}
+	rest := line[len(prefix):]
+	if sp := bytes.IndexByte(rest, ' '); sp > 0 {
+		if id, err := strconv.ParseUint(string(rest[:sp]), 10, 64); err == nil {
+			return id
+		}
+	}
+	return 0
+}
+
 func (r *Repo) WithRepositoryLock(operation string, fn func() error) error {
 	if fn == nil {
 		return nil
 	}
-	if r.enterNestedRepositoryLock() {
-		defer r.exitNestedRepositoryLock()
+	gid := currentGoroutineID()
+
+	r.repositoryLockMu.Lock()
+	if r.repositoryLockCond == nil {
+		r.repositoryLockCond = sync.NewCond(&r.repositoryLockMu)
+	}
+	// True reentrancy is permitted ONLY for the same owning goroutine.
+	// Competing goroutines sharing *Repo serialize cleanly here.
+	if r.repositoryLockDepth > 0 && gid != 0 && r.repositoryLockOwner == gid {
+		r.repositoryLockDepth++
+		r.repositoryLockMu.Unlock()
+		defer func() {
+			r.repositoryLockMu.Lock()
+			if r.repositoryLockDepth > 0 {
+				r.repositoryLockDepth--
+			}
+			r.repositoryLockMu.Unlock()
+		}()
 		return fn()
 	}
+	for r.repositoryLockDepth > 0 {
+		r.repositoryLockCond.Wait()
+	}
+	// Reserve ownership in-process before acquiring the filesystem lock so no
+	// sibling goroutine races AcquireRepositoryLock.
+	r.repositoryLockOwner = gid
+	r.repositoryLockDepth = 1
+	r.repositoryLockMu.Unlock()
 
 	lock, err := r.AcquireRepositoryLock(operation)
 	if err != nil {
+		r.repositoryLockMu.Lock()
+		r.repositoryLockDepth = 0
+		r.repositoryLockOwner = 0
+		r.repositoryLockCond.Broadcast()
+		r.repositoryLockMu.Unlock()
 		return err
 	}
 	r.repositoryLockMu.Lock()
 	r.repositoryLock = lock
-	r.repositoryLockDepth = 1
 	r.repositoryLockMu.Unlock()
 
 	fnErr := fn()
@@ -74,24 +126,6 @@ func (r *Repo) withRepositoryLock(operation string, fn func() error) error {
 	return r.WithRepositoryLock(operation, fn)
 }
 
-func (r *Repo) enterNestedRepositoryLock() bool {
-	r.repositoryLockMu.Lock()
-	defer r.repositoryLockMu.Unlock()
-	if r.repositoryLockDepth == 0 {
-		return false
-	}
-	r.repositoryLockDepth++
-	return true
-}
-
-func (r *Repo) exitNestedRepositoryLock() {
-	r.repositoryLockMu.Lock()
-	defer r.repositoryLockMu.Unlock()
-	if r.repositoryLockDepth > 0 {
-		r.repositoryLockDepth--
-	}
-}
-
 func (r *Repo) releaseRepositoryLock() error {
 	r.repositoryLockMu.Lock()
 	if r.repositoryLockDepth > 0 {
@@ -103,6 +137,10 @@ func (r *Repo) releaseRepositoryLock() error {
 	}
 	lock := r.repositoryLock
 	r.repositoryLock = nil
+	r.repositoryLockOwner = 0
+	if r.repositoryLockCond != nil {
+		r.repositoryLockCond.Broadcast()
+	}
 	r.repositoryLockMu.Unlock()
 	if lock == nil {
 		return nil
@@ -116,29 +154,58 @@ func (r *Repo) AcquireRepositoryLock(operation string) (*RepositoryLock, error) 
 	deadline := time.Now().Add(repositoryLockWaitLimit())
 
 	for {
-		if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+		dir := filepath.Dir(lockPath)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, fmt.Errorf("repository lock: mkdir: %w", err)
 		}
 
-		f, err := os.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if err == nil {
-			if writeErr := writeRepositoryLockFile(f, repositoryLockInfo(operation)); writeErr != nil {
-				_ = f.Close()
-				_ = os.Remove(lockPath)
-				return nil, writeErr
-			}
-			if err := f.Close(); err != nil {
-				_ = os.Remove(lockPath)
-				return nil, fmt.Errorf("repository lock: close: %w", err)
-			}
+		// Publish the complete owner record atomically via temp file + hard link
+		// so a competing process never observes a partial 0-byte lock file.
+		tmp, tmpErr := os.CreateTemp(dir, ".repository.lock.tmp-*")
+		if tmpErr != nil {
+			return nil, fmt.Errorf("repository lock: create temp: %w", tmpErr)
+		}
+		tmpPath := tmp.Name()
+		if writeErr := writeRepositoryLockFile(tmp, repositoryLockInfo(operation)); writeErr != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return nil, writeErr
+		}
+		if closeErr := tmp.Close(); closeErr != nil {
+			_ = os.Remove(tmpPath)
+			return nil, fmt.Errorf("repository lock: close temp: %w", closeErr)
+		}
+		linkErr := os.Link(tmpPath, lockPath)
+		_ = os.Remove(tmpPath)
+		if linkErr == nil {
 			if err := fsyncParentDir(lockPath); err != nil {
 				_ = os.Remove(lockPath)
 				return nil, fmt.Errorf("repository lock: sync parent: %w", err)
 			}
 			return &RepositoryLock{repo: r, path: lockPath}, nil
 		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, fmt.Errorf("repository lock: acquire: %w", err)
+		if !errors.Is(linkErr, os.ErrExist) {
+			// Fallback for filesystems that disallow hard links.
+			f, err := os.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+			if err == nil {
+				if writeErr := writeRepositoryLockFile(f, repositoryLockInfo(operation)); writeErr != nil {
+					_ = f.Close()
+					_ = os.Remove(lockPath)
+					return nil, writeErr
+				}
+				if err := f.Close(); err != nil {
+					_ = os.Remove(lockPath)
+					return nil, fmt.Errorf("repository lock: close: %w", err)
+				}
+				if err := fsyncParentDir(lockPath); err != nil {
+					_ = os.Remove(lockPath)
+					return nil, fmt.Errorf("repository lock: sync parent: %w", err)
+				}
+				return &RepositoryLock{repo: r, path: lockPath}, nil
+			}
+			if !errors.Is(err, os.ErrExist) {
+				return nil, fmt.Errorf("repository lock: acquire: %w", err)
+			}
 		}
 
 		status, statusErr := r.RepositoryLockStatus()
@@ -189,9 +256,10 @@ func (r *Repo) RepositoryLockStatus() (RepositoryLockStatus, error) {
 
 	info, parseErr := parseRepositoryLockInfo(data)
 	if parseErr != nil {
-		status.Stale = true
-		status.Reason = parseErr.Error()
 		status.Age = repositoryLockFileAge(path)
+		// Avoid stealing a freshly-created lock file on filesystems without atomic link(2).
+		status.Stale = status.Age >= 2*time.Second || len(bytes.TrimSpace(data)) > 0
+		status.Reason = parseErr.Error()
 		return status, nil
 	}
 	status.Info = info

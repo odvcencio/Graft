@@ -378,6 +378,9 @@ func (c *Client) ListRefs(ctx context.Context) (map[string]object.Hash, error) {
 			if name == "" {
 				continue
 			}
+			if err := validateRemoteRefName(name); err != nil {
+				return nil, fmt.Errorf("invalid remote ref %q: %w", name, err)
+			}
 			h := object.Hash(strings.TrimSpace(hash))
 			if err := ValidateHash(h); err != nil {
 				return nil, fmt.Errorf("invalid hash for ref %q: %w", name, err)
@@ -392,6 +395,26 @@ func (c *Client) ListRefs(ctx context.Context) (map[string]object.Hash, error) {
 	}
 
 	return nil, fmt.Errorf("%w: limit=%d", ErrRemotePaginationLimitExceeded, listRefsPageLimit)
+}
+
+func validateRemoteRefName(name string) error {
+	if name == "" || strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") {
+		return fmt.Errorf("disallowed leading or trailing slash")
+	}
+	if strings.ContainsAny(name, "\\\x00 \t\r\n~^:?*[") {
+		return fmt.Errorf("disallowed characters")
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("control character")
+		}
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".lock") {
+			return fmt.Errorf("disallowed ref segment %q", seg)
+		}
+	}
+	return nil
 }
 
 // BatchObjects fetches missing objects reachable from wants and not in haves.

@@ -84,9 +84,6 @@ func GenerateSigningKey(path string) error {
 		return fmt.Errorf("marshal private key: %w", err)
 	}
 	privPEM := pem.EncodeToMemory(pemBlock)
-	if err := os.WriteFile(path, privPEM, 0o600); err != nil {
-		return fmt.Errorf("write private key: %w", err)
-	}
 
 	// Marshal the public key into authorized_keys format.
 	sshPub, err := ssh.NewPublicKey(pubKey)
@@ -94,10 +91,72 @@ func GenerateSigningKey(path string) error {
 		return fmt.Errorf("create ssh public key: %w", err)
 	}
 	pubData := ssh.MarshalAuthorizedKey(sshPub)
-	if err := os.WriteFile(path+".pub", pubData, 0o644); err != nil {
-		// Clean up the private key if public key write fails.
-		os.Remove(path)
+
+	// Write both files atomically via temp files so forced rotation tightens
+	// permissions to 0600 and never deletes a pre-existing key on partial failure.
+	privTmp, err := os.CreateTemp(dir, ".ssh-priv-*")
+	if err != nil {
+		return fmt.Errorf("create private key temp: %w", err)
+	}
+	privTmpName := privTmp.Name()
+	if err := privTmp.Chmod(0o600); err != nil {
+		_ = privTmp.Close()
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("chmod private key temp: %w", err)
+	}
+	if _, err := privTmp.Write(privPEM); err != nil {
+		_ = privTmp.Close()
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("write private key: %w", err)
+	}
+	if err := privTmp.Sync(); err != nil {
+		_ = privTmp.Close()
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("sync private key: %w", err)
+	}
+	if err := privTmp.Close(); err != nil {
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("close private key: %w", err)
+	}
+
+	pubTmp, err := os.CreateTemp(dir, ".ssh-pub-*")
+	if err != nil {
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("create public key temp: %w", err)
+	}
+	pubTmpName := pubTmp.Name()
+	if err := pubTmp.Chmod(0o644); err != nil {
+		_ = pubTmp.Close()
+		_ = os.Remove(pubTmpName)
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("chmod public key temp: %w", err)
+	}
+	if _, err := pubTmp.Write(pubData); err != nil {
+		_ = pubTmp.Close()
+		_ = os.Remove(pubTmpName)
+		_ = os.Remove(privTmpName)
 		return fmt.Errorf("write public key: %w", err)
+	}
+	if err := pubTmp.Sync(); err != nil {
+		_ = pubTmp.Close()
+		_ = os.Remove(pubTmpName)
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("sync public key: %w", err)
+	}
+	if err := pubTmp.Close(); err != nil {
+		_ = os.Remove(pubTmpName)
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("close public key: %w", err)
+	}
+
+	if err := os.Rename(pubTmpName, path+".pub"); err != nil {
+		_ = os.Remove(pubTmpName)
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("install public key: %w", err)
+	}
+	if err := os.Rename(privTmpName, path); err != nil {
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("install private key: %w", err)
 	}
 
 	return nil

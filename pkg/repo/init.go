@@ -334,7 +334,10 @@ func (r *Repo) UpdateRefCAS(name string, h object.Hash, expectedOld ...object.Ha
 	if name == "HEAD" {
 		baseDir = r.GraftDir
 	}
-	refPath := filepath.Join(baseDir, name)
+	refPath, err := resolveSafeRefPath(baseDir, name)
+	if err != nil {
+		return fmt.Errorf("update ref %q: %w", name, err)
+	}
 
 	dir := filepath.Dir(refPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -408,7 +411,10 @@ func (r *Repo) UpdateRefCAS(name string, h object.Hash, expectedOld ...object.Ha
 // readRefHash under lock, remove ref file, then clean up lock.
 func (r *Repo) DeleteRefCAS(name string, expectedOld object.Hash) error {
 	baseDir := r.refsBaseDir()
-	refPath := filepath.Join(baseDir, name)
+	refPath, err := resolveSafeRefPath(baseDir, name)
+	if err != nil {
+		return fmt.Errorf("delete ref %q: %w", name, err)
+	}
 	lockPath := refPath + ".lock"
 
 	lockFile, err := acquireRefLock(lockPath)

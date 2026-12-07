@@ -720,6 +720,44 @@ func (r *Repo) merge(branchName string) (*MergeReport, error) {
 
 	report := input.report
 
+	// Preflight working tree and staging under the repository lock so merges
+	// cannot silently overwrite uncommitted local edits or fold unrelated staged
+	// changes into the merge commit.
+	affectedPaths := make(map[string]bool)
+	if input.mergeResult != nil {
+		for _, f := range input.mergeResult.Files {
+			if f.Status != "unchanged" {
+				affectedPaths[f.Path] = true
+			}
+		}
+	}
+	for _, p := range input.deletedPaths {
+		affectedPaths[p] = true
+	}
+	if report.IsFastForward {
+		if headCommit, err := r.Store.ReadCommit(input.headHash); err == nil {
+			if branchCommit, err := r.Store.ReadCommit(input.branchHash); err == nil {
+				headFiles, _ := r.FlattenTree(headCommit.TreeHash)
+				branchFiles, _ := r.FlattenTree(branchCommit.TreeHash)
+				headMap := indexByPath(headFiles)
+				branchMap := indexByPath(branchFiles)
+				for p, bf := range branchMap {
+					if hf, ok := headMap[p]; !ok || hf.BlobHash != bf.BlobHash || hf.Mode != bf.Mode {
+						affectedPaths[p] = true
+					}
+				}
+				for p := range headMap {
+					if _, ok := branchMap[p]; !ok {
+						affectedPaths[p] = true
+					}
+				}
+			}
+		}
+	}
+	if err := r.preflightMergeWorktree(affectedPaths); err != nil {
+		return nil, err
+	}
+
 	// Fast-forward: delegate to the fast-forward handler.
 	if report.IsFastForward {
 		return r.mergeFastForward(branchName, input.headHash, input.branchHash)
@@ -746,21 +784,19 @@ func (r *Repo) merge(branchName string) (*MergeReport, error) {
 		})
 	}
 
-	// 6/7. Write files to working directory.
+	// 6/7. Write files to working directory using root-confined safe writes.
 	for _, mf := range mergedFiles {
-		absPath := filepath.Join(r.RootDir, filepath.FromSlash(mf.path))
-		dir := filepath.Dir(absPath)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("merge: mkdir %q: %w", dir, err)
-		}
-		if err := os.WriteFile(absPath, mf.content, filePermFromMode(mf.mode)); err != nil {
+		if err := writeWorktreeFileSafe(r.RootDir, mf.path, mf.content, filePermFromMode(mf.mode)); err != nil {
 			return nil, fmt.Errorf("merge: write %q: %w", mf.path, err)
 		}
 	}
 
 	// Remove deleted files.
 	for _, path := range input.deletedPaths {
-		absPath := filepath.Join(r.RootDir, filepath.FromSlash(path))
+		absPath, err := r.safeWorktreePath(path)
+		if err != nil {
+			return nil, fmt.Errorf("merge: unsafe delete path %q: %w", path, err)
+		}
 		if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
 			return nil, fmt.Errorf("merge: remove %q: %w", path, err)
 		}
@@ -1108,4 +1144,24 @@ func collectAllPaths(base, ours, theirs map[string]TreeFileEntry) []string {
 	}
 	sort.Strings(paths)
 	return paths
+}
+
+// preflightMergeWorktree verifies before mutating any working-tree or index
+// state that no staged changes would be folded into the merge commit and no
+// unstaged or untracked local file colliding with merge-affected paths would be
+// overwritten.
+func (r *Repo) preflightMergeWorktree(affectedPaths map[string]bool) error {
+	statuses, err := r.Status()
+	if err != nil {
+		return fmt.Errorf("merge: preflight status: %w", err)
+	}
+	for _, st := range statuses {
+		if st.IndexStatus != StatusClean {
+			return fmt.Errorf("merge: staged changes in %q would be included in merge commit; commit or unstage them first", st.Path)
+		}
+		if st.WorkStatus != StatusClean && affectedPaths[st.Path] {
+			return fmt.Errorf("merge: local changes to %q would be overwritten by merge; commit or stash them first", st.Path)
+		}
+	}
+	return nil
 }

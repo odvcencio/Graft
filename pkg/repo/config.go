@@ -3,6 +3,7 @@ package repo
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,7 +78,10 @@ func (r *Repo) SetRemote(name, remoteURL string) error {
 	if name == "" {
 		return fmt.Errorf("set remote: remote name is required")
 	}
-	remoteURL = strings.TrimSpace(remoteURL)
+	if strings.ContainsAny(name, `/\`) || ValidateRefName("refs/remotes/"+name+"/main") != nil {
+		return fmt.Errorf("set remote: invalid remote name %q", name)
+	}
+	remoteURL = sanitizeRemoteURLForStorage(strings.TrimSpace(remoteURL))
 	if remoteURL == "" {
 		return fmt.Errorf("set remote: remote URL is required")
 	}
@@ -88,6 +92,18 @@ func (r *Repo) SetRemote(name, remoteURL string) error {
 	}
 	cfg.Remotes[name] = remoteURL
 	return r.WriteConfig(cfg)
+}
+
+func sanitizeRemoteURLForStorage(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil {
+		return raw
+	}
+	if strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https") {
+		u.User = nil
+		return u.String()
+	}
+	return raw
 }
 
 // RemoteURL returns the configured URL for the given remote name.

@@ -89,9 +89,10 @@ func TestRemoteCmdHumanOutputStillUsesRawURLs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("repo.Init: %v", err)
 	}
+	// Simulate a pre-existing legacy config entry to verify human output prints stored URLs as-is.
 	rawURL := "https://alice:secret@example.com/graft/alice/repo"
-	if err := r.SetRemote("origin", rawURL); err != nil {
-		t.Fatalf("SetRemote(origin): %v", err)
+	if err := r.WriteConfig(&repo.Config{Remotes: map[string]string{"origin": rawURL}}); err != nil {
+		t.Fatalf("WriteConfig(origin): %v", err)
 	}
 
 	restore := chdirForTest(t, dir)
@@ -107,6 +108,24 @@ func TestRemoteCmdHumanOutputStillUsesRawURLs(t *testing.T) {
 	}
 	if got := strings.TrimSpace(out.String()); got != "origin\t"+rawURL {
 		t.Fatalf("remote output = %q, want raw URL", got)
+	}
+}
+
+func TestSetRemoteStripsEmbeddedHTTPUserinfo(t *testing.T) {
+	dir := t.TempDir()
+	r, err := repo.Init(dir)
+	if err != nil {
+		t.Fatalf("repo.Init: %v", err)
+	}
+	if err := r.SetRemote("origin", "https://alice:secret@example.com/graft/alice/repo"); err != nil {
+		t.Fatalf("SetRemote: %v", err)
+	}
+	got, err := r.RemoteURL("origin")
+	if err != nil {
+		t.Fatalf("RemoteURL: %v", err)
+	}
+	if got != "https://example.com/graft/alice/repo" {
+		t.Fatalf("stored remote URL = %q, want credentials stripped", got)
 	}
 }
 

@@ -306,19 +306,77 @@ func VerifyWithPublicKey(payload []byte, signature string, trustedPub *HybridPub
 	return nil
 }
 
-// WriteKeypairFiles writes private key PEM to path (0600) and public key line
-// to path+".pub" (0644), cleaning up on partial failure.
+// WriteKeypairFiles atomically writes private key PEM to path (0600) and public
+// key line to path+".pub" (0644), tightening permissions on replacement and
+// preserving any pre-existing keypair if writing fails.
 func WriteKeypairFiles(path string, priv *HybridPrivateKey) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("pqc: mkdir %s: %w", dir, err)
 	}
-	if err := os.WriteFile(path, priv.MarshalPEM(), 0o600); err != nil {
+	privTmp, err := os.CreateTemp(dir, ".pqc-priv-*")
+	if err != nil {
+		return fmt.Errorf("pqc: create private key temp: %w", err)
+	}
+	privTmpName := privTmp.Name()
+	if err := privTmp.Chmod(0o600); err != nil {
+		_ = privTmp.Close()
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("pqc: chmod private key temp: %w", err)
+	}
+	if _, err := privTmp.Write(priv.MarshalPEM()); err != nil {
+		_ = privTmp.Close()
+		_ = os.Remove(privTmpName)
 		return fmt.Errorf("pqc: write private key: %w", err)
 	}
-	if err := os.WriteFile(path+".pub", priv.Public().MarshalAuthorized(), 0o644); err != nil {
-		_ = os.Remove(path)
+	if err := privTmp.Sync(); err != nil {
+		_ = privTmp.Close()
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("pqc: sync private key: %w", err)
+	}
+	if err := privTmp.Close(); err != nil {
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("pqc: close private key: %w", err)
+	}
+
+	pubTmp, err := os.CreateTemp(dir, ".pqc-pub-*")
+	if err != nil {
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("pqc: create public key temp: %w", err)
+	}
+	pubTmpName := pubTmp.Name()
+	if err := pubTmp.Chmod(0o644); err != nil {
+		_ = pubTmp.Close()
+		_ = os.Remove(pubTmpName)
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("pqc: chmod public key temp: %w", err)
+	}
+	if _, err := pubTmp.Write(priv.Public().MarshalAuthorized()); err != nil {
+		_ = pubTmp.Close()
+		_ = os.Remove(pubTmpName)
+		_ = os.Remove(privTmpName)
 		return fmt.Errorf("pqc: write public key: %w", err)
+	}
+	if err := pubTmp.Sync(); err != nil {
+		_ = pubTmp.Close()
+		_ = os.Remove(pubTmpName)
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("pqc: sync public key: %w", err)
+	}
+	if err := pubTmp.Close(); err != nil {
+		_ = os.Remove(pubTmpName)
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("pqc: close public key: %w", err)
+	}
+
+	if err := os.Rename(pubTmpName, path+".pub"); err != nil {
+		_ = os.Remove(pubTmpName)
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("pqc: install public key: %w", err)
+	}
+	if err := os.Rename(privTmpName, path); err != nil {
+		_ = os.Remove(privTmpName)
+		return fmt.Errorf("pqc: install private key: %w", err)
 	}
 	return nil
 }

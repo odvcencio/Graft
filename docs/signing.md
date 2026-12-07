@@ -1,12 +1,14 @@
 # Graft Signing
 
-Graft uses SSH keys for commit signatures, annotated tag signatures, and release
-artifact signatures. This document is the stable operator contract for the
-current formats.
+Graft supports both hybrid post-quantum (`pqcsig-v1`, ML-DSA-65 + Ed25519) and
+OpenSSH (`sshsig-v1`, Ed25519) keys for commit signatures, annotated tag
+signatures, and release artifact signatures. This document is the stable
+operator contract for the current formats.
 
 ## Key Material
 
-Graft signing keys are OpenSSH Ed25519 keys.
+Graft signing keys are either hybrid post-quantum keys (`graft-pqc-hybrid-v1`,
+combining ML-DSA-65 and Ed25519) or OpenSSH Ed25519 keys.
 
 ```bash
 graft auth setup --host https://orchard.dev
@@ -20,17 +22,19 @@ OpenSSH `authorized_keys` lines with mode `0644`.
 
 ## Signature Encoding
 
-Commit, tag, and release signatures use the same encoded SSH signature string:
+Commit, tag, and release signatures use one of two encoded signature envelopes:
 
 ```text
+pqcsig-v1:ml-dsa-65+ed25519:<public-key-b64>:<signature-b64>
 sshsig-v1:<algorithm>:<public-key-b64>:<signature-b64>
 ```
 
-- `sshsig-v1` is Graft's current signature envelope version.
-- `algorithm` is the SSH signature algorithm returned by the signer, normally
-  `ssh-ed25519`.
-- `public-key-b64` is the base64 encoding of the raw SSH public key bytes.
-- `signature-b64` is the base64 encoding of the SSH signature blob.
+- `pqcsig-v1` is Graft's hybrid post-quantum signature envelope (ML-DSA-65 + Ed25519).
+- `sshsig-v1` is Graft's OpenSSH signature envelope.
+- `algorithm` is `ml-dsa-65+ed25519` for hybrid PQC keys, or the SSH signature
+  algorithm returned by the signer (normally `ssh-ed25519`).
+- `public-key-b64` is the base64 encoding of the raw binary public key bytes.
+- `signature-b64` is the base64 encoding of the signature blob.
 
 The embedded public key lets Graft verify that a signature is internally
 consistent before checking whether the key is trusted.
@@ -85,15 +89,18 @@ graft verify commit <commit-hash> --allowed-signers ./allowed_signers
 graft verify commit <commit-hash> --require-signed --allowed-signers ./allowed_signers
 ```
 
-Allowed signers use one entry per line:
+Allowed signers use one entry per line (multiple lines may share the same
+principal email to support overlapping key rotation):
 
 ```text
+alice@example.com graft-pqc-hybrid-v1 <base64-hybrid-pubkey>
 alice@example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
 ```
 
-Graft first verifies the signature against the embedded public key. When
-`--allowed-signers` is provided, the embedded public key must match one of the
-trusted keys in that file.
+Graft walks the full reachable commit DAG (including all merge parents) when
+verifying a branch or push policy. Graft first verifies the signature against
+the embedded public key. When `--allowed-signers` is provided, the embedded
+public key must match one of the trusted keys in that file.
 
 By default, unsigned commits are advisory: they are reported in human and JSON
 output, but they do not fail the command. Use `--require-signed` to make any
@@ -154,11 +161,12 @@ operator workflows.
 ## Release Artifact Payload
 
 Release signatures sign each artifact independently. The JSON signature report
-declares:
+declares `"signatureFormat": "pqcsig-v1"` when signed with a hybrid PQC key or
+`"sshsig-v1"` when signed with an OpenSSH key:
 
 ```json
 {
-  "signatureFormat": "sshsig-v1",
+  "signatureFormat": "pqcsig-v1",
   "payloadFormat": "graft-release-artifact-v1"
 }
 ```
@@ -202,6 +210,5 @@ required.
 
 ## Current Limits
 
-- Protected-repository enforcement still requires callers to run
-  `graft push --require-signed`, explicit verify commands, or equivalent hook
-  policy until Orchard enforces protected refs server-side.
+- Local CLI preflight checks (`graft push --require-signed`, `graft verify --signatures`)
+  complement Orchard's server-side branch-protection signature enforcement.

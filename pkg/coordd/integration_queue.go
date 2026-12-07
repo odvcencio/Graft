@@ -570,7 +570,14 @@ func (q *IntegrationQueue) publishReceipt(ctx context.Context, receipt *Integrat
 	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), name)
+	if err := os.Rename(f.Name(), name); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 func (q *IntegrationQueue) advanceRef(receipt *IntegrationReceipt) {
