@@ -153,6 +153,7 @@ uses them to constrain subsequent requests.
 | `filter` | Client supports partial clone object filters |
 | `include-tag` | Client requests tag objects be included when fetching tagged commits |
 | `resumable-pack` | Client supports chunked pack upload with retry tokens |
+| `gtqv-sidecars` | Server supports GTQV pack vector sidecar list/download/upload endpoints (`/sidecars`) |
 
 ### 3.2 Negotiation Process
 
@@ -210,7 +211,9 @@ headers (`Graft-Protocol`, `Graft-Capabilities`).
 
 ### 4.5 User Configuration File
 
-The `~/.graftconfig` file is a JSON file with mode `0600`:
+The `~/.graftconfig` file is a JSON file with mode `0600`. Credentials are
+bound by exact origin (`scheme://host[:port]`) to prevent leaking bearer tokens
+across different servers, and multi-host setups can use `orchard_profiles`:
 
 ```json
 {
@@ -220,7 +223,13 @@ The `~/.graftconfig` file is a JSON file with mode `0600`:
   "username": "alice",
   "owner": "alice",
   "signing_key_path": "/home/alice/.graft/signing_key",
-  "auto_sign": true
+  "auto_sign": true,
+  "orchard_profiles": {
+    "https://orchard.example.internal": {
+      "token": "graft_pat_...",
+      "username": "alice"
+    }
+  }
 }
 ```
 

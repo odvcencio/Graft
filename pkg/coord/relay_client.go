@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -109,6 +110,11 @@ func (c *RelayClient) readResponse(ctx context.Context, emit func(RelayEvent) er
 		return nil // Retry transport failures.
 	}
 	defer response.Body.Close()
+	switch response.StatusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden,
+		http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusGone:
+		return fmt.Errorf("relay endpoint returned terminal HTTP %d", response.StatusCode)
+	}
 	mediaType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if response.StatusCode != http.StatusOK || mediaType != "text/event-stream" {
 		return nil

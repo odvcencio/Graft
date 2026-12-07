@@ -149,7 +149,7 @@ func (r *Repo) checkout(target string) (err error) {
 			// If LFS content not available, write pointer file as-is (lazy fetch later).
 		}
 
-		if err := os.WriteFile(absPath, blobData, filePermFromMode(f.Mode)); err != nil {
+		if err := writeWorktreeFileSafe(r.RootDir, f.Path, blobData, filePermFromMode(f.Mode)); err != nil {
 			return fmt.Errorf("checkout: write %q: %w", f.Path, err)
 		}
 	}

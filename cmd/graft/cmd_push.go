@@ -92,7 +92,7 @@ func newPushCmd() *cobra.Command {
 func verifyPushSignaturePolicy(r *repo.Repo, localRef string, requireSigned bool, allowedSignersPath string) error {
 	switch {
 	case strings.HasPrefix(localRef, "refs/heads/"):
-		results, err := collectSignatureResultsFromRef(r, localRef, 100, allowedSignersPath)
+		results, err := collectSignatureResultsFromRef(r, localRef, 0, allowedSignersPath)
 		if err != nil {
 			return err
 		}
@@ -168,6 +168,9 @@ func pushBranchGot(cmd *cobra.Command, r *repo.Repo, remoteName, remoteURL, bran
 
 	if hasRemote && remoteHash == localHash {
 		_ = r.UpdateRef(remoteTrackingRefName(remoteName, remoteRef), remoteHash)
+		if _, sidecarErr := client.PushMissingSidecars(cmd.Context(), r.VectorPackDir()); sidecarErr != nil {
+			return fmt.Errorf("push: sync vector sidecars: %w", sidecarErr)
+		}
 		fmt.Fprintf(cmd.OutOrStdout(), "everything up-to-date (%s)\n", shortHash(localHash))
 		return nil
 	}
@@ -262,6 +265,11 @@ func pushBranchGot(cmd *cobra.Command, r *repo.Repo, remoteName, remoteURL, bran
 		fmt.Fprintf(cmd.ErrOrStderr(), "warning: LFS push failed: %v\n", err)
 	} else if lfsCount > 0 {
 		fmt.Fprintf(cmd.OutOrStdout(), "pushed %d LFS objects\n", lfsCount)
+	}
+
+	// Synchronize GTQV pack vector sidecars when supported by the remote.
+	if _, sidecarErr := client.PushMissingSidecars(cmd.Context(), r.VectorPackDir()); sidecarErr != nil {
+		return fmt.Errorf("push: sync vector sidecars: %w", sidecarErr)
 	}
 
 	return nil

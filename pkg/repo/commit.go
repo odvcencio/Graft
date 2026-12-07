@@ -131,7 +131,7 @@ func (r *Repo) commitWithOptions(message, author string, opts CommitOptions) (co
 	if err != nil {
 		return "", fmt.Errorf("commit: %w", err)
 	}
-	if len(stg.Entries) == 0 {
+	if len(stg.Entries) == 0 && !r.headHasTrackedFiles() {
 		return "", fmt.Errorf("commit: nothing staged")
 	}
 
@@ -328,7 +328,7 @@ func (r *Repo) commitAmendWithOptions(message, author string, opts CommitOptions
 	if err != nil {
 		return "", fmt.Errorf("commit --amend: %w", err)
 	}
-	if len(stg.Entries) == 0 {
+	if len(stg.Entries) == 0 && !r.headHasTrackedFiles() {
 		return "", fmt.Errorf("commit --amend: nothing staged")
 	}
 
@@ -575,4 +575,23 @@ func (r *Repo) commitFromStagingLocked(p commitStagingParams) (commitHash object
 	r.GitShadowSyncSnapshot(p.Message, p.Author)
 	r.recordGitShadowCommit(commitHash)
 	return commitHash, nil
+}
+
+// headHasTrackedFiles reports whether HEAD resolves to a commit whose tree
+// contains at least one tracked file. This allows committing the deletion of
+// the last remaining tracked file in a repository.
+func (r *Repo) headHasTrackedFiles() bool {
+	headHash, err := r.ResolveRef("HEAD")
+	if err != nil || headHash == "" {
+		return false
+	}
+	commit, err := r.Store.ReadCommit(headHash)
+	if err != nil {
+		return false
+	}
+	files, err := r.FlattenTree(commit.TreeHash)
+	if err != nil {
+		return false
+	}
+	return len(files) > 0
 }

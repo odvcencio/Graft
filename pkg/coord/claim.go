@@ -769,6 +769,20 @@ func extractEntitySymbolName(key string) string {
 // 2. Delete ref via DeleteRefCAS
 // If step 1 succeeds but step 2 fails (crash), GC cleans up tombstones.
 func (c *Coordinator) ReleaseClaim(keyHash string) error {
+	return c.releaseClaim(keyHash, "")
+}
+
+// ReleaseClaimIfOwned removes a claim only if it is still owned by expectedAgent.
+// If the claim has already been released or transferred to another agent, it is
+// left untouched and nil is returned.
+func (c *Coordinator) ReleaseClaimIfOwned(keyHash, expectedAgent string) error {
+	if strings.TrimSpace(expectedAgent) == "" {
+		return fmt.Errorf("expected agent ID is required")
+	}
+	return c.releaseClaim(keyHash, expectedAgent)
+}
+
+func (c *Coordinator) releaseClaim(keyHash, expectedAgent string) error {
 	ref := refPath("claims", keyHash)
 	oldHash, err := c.Repo.ResolveRef(ref)
 	if err != nil {
@@ -780,6 +794,9 @@ func (c *Coordinator) ReleaseClaim(keyHash string) error {
 	if err := c.readJSONBlob(oldHash, &existing); err != nil {
 		return err
 	}
+	if expectedAgent != "" && existing.Agent != expectedAgent {
+		return nil // transferred or re-claimed by another agent
+	}
 	releasedEntityKey := existing.EntityKey
 	releasedFile := existing.File
 
@@ -790,11 +807,17 @@ func (c *Coordinator) ReleaseClaim(keyHash string) error {
 		return err
 	}
 	if err := c.Repo.UpdateRefCAS(ref, tombstoneHash, oldHash); err != nil {
+		if expectedAgent != "" && errors.Is(err, graftrepo.ErrRefCASMismatch) {
+			return nil // concurrent mutation (e.g. transfer/re-claim)
+		}
 		return fmt.Errorf("write tombstone: %w", err)
 	}
 
 	// Step 2: Delete the ref
 	if err := c.Repo.DeleteRefCAS(ref, tombstoneHash); err != nil {
+		if expectedAgent != "" && errors.Is(err, graftrepo.ErrRefCASMismatch) {
+			return nil
+		}
 		return err
 	}
 

@@ -40,7 +40,13 @@ func retryDo(client *http.Client, req *http.Request, maxAttempts int) (*http.Res
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
-			time.Sleep(backoff)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-req.Context().Done():
+				timer.Stop()
+				return nil, req.Context().Err()
+			case <-timer.C:
+			}
 			backoff *= 2
 		}
 
@@ -52,6 +58,9 @@ func retryDo(client *http.Client, req *http.Request, maxAttempts int) (*http.Res
 
 		resp, err := client.Do(req)
 		if err != nil {
+			if req.Context().Err() != nil {
+				return nil, req.Context().Err()
+			}
 			lastErr = err
 			lastResp = nil
 			continue
@@ -64,6 +73,11 @@ func retryDo(client *http.Client, req *http.Request, maxAttempts int) (*http.Res
 
 		// Don't retry success.
 		if resp.StatusCode < 400 {
+			return resp, nil
+		}
+
+		// Preserve the final retryable response body for callers to inspect.
+		if attempt == maxAttempts-1 {
 			return resp, nil
 		}
 

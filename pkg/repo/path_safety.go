@@ -2,6 +2,7 @@ package repo
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -47,6 +48,12 @@ func validateRepoPathElement(name string) error {
 	}
 	if strings.ContainsRune(name, '\x00') {
 		return fmt.Errorf("path segment %q contains NUL byte", name)
+	}
+	if strings.ContainsAny(name, "\t\r\n") {
+		return fmt.Errorf("path segment %q contains disallowed control/delimiter character", name)
+	}
+	if strings.EqualFold(name, ".graft") || strings.EqualFold(name, ".got") {
+		return fmt.Errorf("path segment %q is a reserved VCS directory", name)
 	}
 	if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {
 		return fmt.Errorf("path segment %q is not portable across supported filesystems", name)
@@ -209,4 +216,114 @@ func (r *Repo) safeWorktreePath(rel string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(r.RootDir, filepath.FromSlash(clean)), nil
+}
+
+// ValidateRefName checks that a reference name is either "HEAD" or a strict,
+// traversal-free ref path under "refs/".
+func ValidateRefName(name string) error {
+	if name == "HEAD" {
+		return nil
+	}
+	if !strings.HasPrefix(name, "refs/") || len(name) <= len("refs/") {
+		return fmt.Errorf("invalid ref name %q: must be HEAD or under refs/", name)
+	}
+	if strings.ContainsAny(name, "\\\x00 \t\r\n~^:?*[") {
+		return fmt.Errorf("invalid ref name %q: contains disallowed characters", name)
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid ref name %q: contains control character", name)
+		}
+	}
+	if !fs.ValidPath(name) {
+		return fmt.Errorf("invalid ref name %q", name)
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") || strings.HasSuffix(seg, ".lock") || strings.HasPrefix(seg, ".") {
+			return fmt.Errorf("invalid ref name %q: disallowed segment %q", name, seg)
+		}
+	}
+	return nil
+}
+
+func resolveSafeRefPath(baseDir, name string) (string, error) {
+	if err := ValidateRefName(name); err != nil {
+		return "", err
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", err
+	}
+	absTarget, err := filepath.Abs(filepath.Join(absBase, filepath.FromSlash(name)))
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("ref path %q escapes repository metadata directory", name)
+	}
+	return absTarget, nil
+}
+
+// writeWorktreeFileSafe materializes a tracked file inside rootDir using
+// os.OpenRoot so neither parent symlinks nor a pre-existing final-component
+// symlink can redirect writes outside the working tree, and explicitly enforces
+// the requested file permissions.
+func writeWorktreeFileSafe(rootDir, relPath string, data []byte, perm os.FileMode) error {
+	clean, err := validateRepoPath(relPath)
+	if err != nil {
+		return err
+	}
+	osRel := filepath.FromSlash(clean)
+	if err := ensureSafeParentDir(rootDir, filepath.Join(rootDir, osRel)); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return fmt.Errorf("open worktree root: %w", err)
+	}
+	defer root.Close()
+
+	if dir := filepath.Dir(osRel); dir != "." && dir != "" {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("mkdir %q: %w", dir, err)
+		}
+	}
+	if info, err := root.Lstat(osRel); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to write through symlink %q", relPath)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("path %q exists and is a directory", relPath)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("lstat %q: %w", relPath, err)
+	}
+	if err := root.WriteFile(osRel, data, perm); err != nil {
+		return err
+	}
+	if err := root.Chmod(osRel, perm); err != nil {
+		return err
+	}
+	return nil
+}
+
+// removeWorktreeFileSafe removes a tracked file inside rootDir using os.OpenRoot
+// so parent symlinks cannot redirect removals outside the working tree.
+func removeWorktreeFileSafe(rootDir, relPath string) error {
+	clean, err := validateRepoPath(relPath)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return fmt.Errorf("open worktree root: %w", err)
+	}
+	defer root.Close()
+
+	osRel := filepath.FromSlash(clean)
+	if err := root.Remove(osRel); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }

@@ -85,6 +85,37 @@ func (r *Repo) resetToCommit(target object.Hash, mode ResetMode) (err error) {
 		}
 	}
 
+	// For hard resets, preflight-read all target blobs and validate every path
+	// BEFORE advancing HEAD/refs or overwriting staging so a corrupt/missing blob
+	// or unsafe path leaves repository state completely untouched.
+	var hardPayloads map[string][]byte
+	if mode == ResetHard {
+		hardPayloads = make(map[string][]byte, len(targetEntries))
+		for path := range currentFiles {
+			if _, inTarget := targetMap[path]; !inTarget {
+				if _, err := r.safeWorktreePath(path); err != nil {
+					return fmt.Errorf("reset --hard: unsafe path %q: %w", path, err)
+				}
+			}
+		}
+		for _, e := range targetEntries {
+			if _, err := r.safeWorktreePath(e.Path); err != nil {
+				return fmt.Errorf("reset --hard: unsafe path %q: %w", e.Path, err)
+			}
+			blob, err := r.Store.ReadBlob(e.BlobHash)
+			if err != nil {
+				return fmt.Errorf("reset --hard: read blob for %q: %w", e.Path, err)
+			}
+			blobData := blob.Data
+			if ptr, ok := ParseLFSPointer(blobData); ok {
+				if lfsContent, lfsErr := r.ReadLFSObject(ptr.OID); lfsErr == nil {
+					blobData = lfsContent
+				}
+			}
+			hardPayloads[e.Path] = blobData
+		}
+	}
+
 	tx, err = r.BeginTransaction("reset")
 	if err != nil {
 		return fmt.Errorf("reset: begin transaction: %w", err)
@@ -166,32 +197,10 @@ func (r *Repo) resetToCommit(target object.Hash, mode ResetMode) (err error) {
 		}
 	}
 
-	// 6b. Write all files from target tree.
+	// 6b. Write all files from target tree using root-confined safe writes.
 	for _, e := range targetEntries {
-		absPath, err := r.safeWorktreePath(e.Path)
-		if err != nil {
-			return fmt.Errorf("reset --hard: unsafe path %q: %w", e.Path, err)
-		}
-
-		dir := filepath.Dir(absPath)
-		if err := ensureSafeParentDir(r.RootDir, absPath); err != nil {
-			return fmt.Errorf("reset --hard: mkdir %q: %w", dir, err)
-		}
-
-		blob, err := r.Store.ReadBlob(e.BlobHash)
-		if err != nil {
-			return fmt.Errorf("reset --hard: read blob for %q: %w", e.Path, err)
-		}
-
-		blobData := blob.Data
-		if ptr, ok := ParseLFSPointer(blobData); ok {
-			lfsContent, lfsErr := r.ReadLFSObject(ptr.OID)
-			if lfsErr == nil {
-				blobData = lfsContent
-			}
-		}
-
-		if err := os.WriteFile(absPath, blobData, filePermFromMode(e.Mode)); err != nil {
+		blobData := hardPayloads[e.Path]
+		if err := writeWorktreeFileSafe(r.RootDir, e.Path, blobData, filePermFromMode(e.Mode)); err != nil {
 			return fmt.Errorf("reset --hard: write %q: %w", e.Path, err)
 		}
 	}

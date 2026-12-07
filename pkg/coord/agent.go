@@ -132,14 +132,18 @@ func (c *Coordinator) Heartbeat(id string) error {
 
 // DeregisterAgent removes an agent and all its claims and watches.
 func (c *Coordinator) DeregisterAgent(id string) error {
-	// Remove claims owned by this agent
+	var cleanupErrs []error
+
+	// Remove claims still owned by this agent (never deleting transferred leases).
 	claims, err := c.ListClaims()
 	if err != nil && !strings.Contains(err.Error(), "not found") {
 		return fmt.Errorf("list claims for cleanup: %w", err)
 	}
 	for _, cl := range claims {
 		if cl.Agent == id {
-			_ = c.ReleaseClaim(cl.EntityKeyHash)
+			if err := c.ReleaseClaimIfOwned(cl.EntityKeyHash, id); err != nil {
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("release claim %s: %w", cl.EntityKeyHash, err))
+			}
 		}
 	}
 
@@ -148,7 +152,9 @@ func (c *Coordinator) DeregisterAgent(id string) error {
 	if err == nil {
 		for _, w := range watches {
 			if w.Agent == id {
-				_ = c.ReleaseWatch(w.EntityKeyHash, id)
+				if err := c.ReleaseWatch(w.EntityKeyHash, id); err != nil {
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("release watch %s: %w", w.EntityKeyHash, err))
+				}
 			}
 		}
 	}
@@ -160,23 +166,35 @@ func (c *Coordinator) DeregisterAgent(id string) error {
 
 	// Remove agent ref
 	ref := refPath("agents", id)
+	var refErr error
+	deleted := false
 	for attempts := 0; attempts < 4; attempts++ {
 		h, err := c.Repo.ResolveRef(ref)
 		if err != nil {
-			return nil // already gone
+			deleted = true // already gone
+			break
 		}
 		if err := c.Repo.DeleteRefCAS(ref, h); err != nil {
 			if errors.Is(err, repopkg.ErrRefCASMismatch) {
 				continue
 			}
 			if strings.Contains(err.Error(), "not found") {
-				return nil
+				deleted = true
+				break
 			}
-			return err
+			refErr = err
+			break
 		}
-		return nil
+		deleted = true
+		break
 	}
-	return fmt.Errorf("deregister agent %s: delete ref %q failed after retries", id, ref)
+	if !deleted && refErr == nil {
+		refErr = fmt.Errorf("deregister agent %s: delete ref %q failed after retries", id, ref)
+	}
+	if refErr != nil {
+		cleanupErrs = append(cleanupErrs, refErr)
+	}
+	return errors.Join(cleanupErrs...)
 }
 
 // GCStaleAgents removes agents whose heartbeat is older than StaleThreshold.

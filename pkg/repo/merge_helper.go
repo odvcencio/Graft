@@ -2,7 +2,6 @@ package repo
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -51,35 +50,104 @@ func (r *Repo) threeWayTreeMerge(
 
 		switch {
 		case inBase && inOurs && inTheirs:
-			// In all three: three-way merge.
+			// In all three: three-way merge (content and executable mode).
+			baseMode := normalizeFileMode(baseMap[path].Mode)
+			oursMode := normalizeFileMode(oursMap[path].Mode)
+			theirsMode := normalizeFileMode(theirsMap[path].Mode)
+			mergedMode, modeConflict := mergeThreeWayMode(baseMode, oursMode, theirsMode)
+
 			if oursMap[path].BlobHash == theirsMap[path].BlobHash {
-				// Same content, no merge needed.
-				result.Files = append(result.Files, ThreeWayFileResult{
-					Path:   path,
-					Status: "unchanged",
-				})
-				continue
-			}
-			if oursMap[path].BlobHash == baseMap[path].BlobHash {
-				// Only theirs changed -- take theirs.
-				content, err := r.readBlobData(theirsMap[path].BlobHash)
+				if mergedMode == oursMode && !modeConflict {
+					// Same content and mode, no merge needed.
+					result.Files = append(result.Files, ThreeWayFileResult{
+						Path:   path,
+						Status: "unchanged",
+					})
+					continue
+				}
+				content, err := r.readBlobData(oursMap[path].BlobHash)
 				if err != nil {
 					return nil, err
+				}
+				status := "clean"
+				conflicts := 0
+				confidence := merge.MergeConfidenceStructuralClean
+				if modeConflict {
+					status = "conflict"
+					conflicts = 1
+					confidence = merge.MergeConfidenceConflictRequired
+					result.HasConflicts = true
+					result.TotalConflicts++
+					result.ConflictDetails = append(result.ConflictDetails, path)
 				}
 				result.Files = append(result.Files, ThreeWayFileResult{
 					Path:       path,
 					Content:    content,
-					Mode:       normalizeFileMode(theirsMap[path].Mode),
-					Status:     "clean",
-					Confidence: merge.MergeConfidenceStructuralClean,
+					Mode:       mergedMode,
+					Status:     status,
+					Conflicts:  conflicts,
+					Confidence: confidence,
+				})
+				continue
+			}
+			if oursMap[path].BlobHash == baseMap[path].BlobHash {
+				// Only theirs changed content -- take theirs with merged mode.
+				content, err := r.readBlobData(theirsMap[path].BlobHash)
+				if err != nil {
+					return nil, err
+				}
+				status := "clean"
+				conflicts := 0
+				confidence := merge.MergeConfidenceStructuralClean
+				if modeConflict {
+					status = "conflict"
+					conflicts = 1
+					confidence = merge.MergeConfidenceConflictRequired
+					result.HasConflicts = true
+					result.TotalConflicts++
+					result.ConflictDetails = append(result.ConflictDetails, path)
+				}
+				result.Files = append(result.Files, ThreeWayFileResult{
+					Path:       path,
+					Content:    content,
+					Mode:       mergedMode,
+					Status:     status,
+					Conflicts:  conflicts,
+					Confidence: confidence,
 				})
 				continue
 			}
 			if theirsMap[path].BlobHash == baseMap[path].BlobHash {
-				// Only ours changed -- keep ours.
+				// Only ours changed content -- keep ours unless theirs changed mode.
+				if mergedMode == oursMode && !modeConflict {
+					result.Files = append(result.Files, ThreeWayFileResult{
+						Path:   path,
+						Status: "unchanged",
+					})
+					continue
+				}
+				content, err := r.readBlobData(oursMap[path].BlobHash)
+				if err != nil {
+					return nil, err
+				}
+				status := "clean"
+				conflicts := 0
+				confidence := merge.MergeConfidenceStructuralClean
+				if modeConflict {
+					status = "conflict"
+					conflicts = 1
+					confidence = merge.MergeConfidenceConflictRequired
+					result.HasConflicts = true
+					result.TotalConflicts++
+					result.ConflictDetails = append(result.ConflictDetails, path)
+				}
 				result.Files = append(result.Files, ThreeWayFileResult{
-					Path:   path,
-					Status: "unchanged",
+					Path:       path,
+					Content:    content,
+					Mode:       mergedMode,
+					Status:     status,
+					Conflicts:  conflicts,
+					Confidence: confidence,
 				})
 				continue
 			}
@@ -90,21 +158,27 @@ func (r *Repo) threeWayTreeMerge(
 				return nil, fmt.Errorf("merge %q: %w", path, err)
 			}
 			status := "clean"
-			if mergeResult.HasConflicts {
+			conflicts := mergeResult.ConflictCount
+			confidence := mergeResult.Confidence
+			if mergeResult.HasConflicts || modeConflict {
 				status = "conflict"
+				if modeConflict && !mergeResult.HasConflicts {
+					conflicts = 1
+					confidence = merge.MergeConfidenceConflictRequired
+				}
 				result.HasConflicts = true
-				result.TotalConflicts += mergeResult.ConflictCount
+				result.TotalConflicts += conflicts
 				result.ConflictDetails = append(result.ConflictDetails, path)
 			}
 			result.Files = append(result.Files, ThreeWayFileResult{
 				Path:            path,
 				Content:         mergeResult.Merged,
-				Mode:            normalizeFileMode(oursMap[path].Mode),
+				Mode:            mergedMode,
 				Status:          status,
-				Conflicts:       mergeResult.ConflictCount,
+				Conflicts:       conflicts,
 				EntityConflicts: mergeResult.EntityConflicts,
 				Diagnostics:     mergeResult.Diagnostics,
-				Confidence:      mergeResult.Confidence,
+				Confidence:      confidence,
 			})
 
 		case !inBase && !inOurs && inTheirs:
@@ -171,7 +245,10 @@ func (r *Repo) threeWayTreeMerge(
 				if err != nil {
 					return nil, err
 				}
-				content := renderFileConflict(oursData, nil)
+				content := oursData
+				if !isBinaryContent(oursData) {
+					content = renderFileConflict(oursData, nil)
+				}
 				result.Files = append(result.Files, ThreeWayFileResult{
 					Path:       path,
 					Content:    content,
@@ -201,7 +278,10 @@ func (r *Repo) threeWayTreeMerge(
 				if err != nil {
 					return nil, err
 				}
-				content := renderFileConflict(nil, theirsData)
+				content := theirsData
+				if !isBinaryContent(theirsData) {
+					content = renderFileConflict(nil, theirsData)
+				}
 				result.Files = append(result.Files, ThreeWayFileResult{
 					Path:       path,
 					Content:    content,
@@ -278,25 +358,33 @@ func (r *Repo) applyThreeWayResult(result *ThreeWayMergeResult) error {
 		if f.Status == "unchanged" || f.Status == "deleted" {
 			continue
 		}
-		absPath := filepath.Join(r.RootDir, filepath.FromSlash(f.Path))
-		dir := filepath.Dir(absPath)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("mkdir %q: %w", dir, err)
-		}
-		if err := os.WriteFile(absPath, f.Content, filePermFromMode(f.Mode)); err != nil {
+		if err := writeWorktreeFileSafe(r.RootDir, f.Path, f.Content, filePermFromMode(f.Mode)); err != nil {
 			return fmt.Errorf("write %q: %w", f.Path, err)
 		}
 	}
 
 	for _, path := range result.DeletedPaths {
-		absPath := filepath.Join(r.RootDir, filepath.FromSlash(path))
-		if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
+		if err := removeWorktreeFileSafe(r.RootDir, path); err != nil {
 			return fmt.Errorf("remove %q: %w", path, err)
 		}
+		absPath := filepath.Join(r.RootDir, filepath.FromSlash(path))
 		r.removeEmptyParents(filepath.Dir(absPath))
 	}
 
 	return nil
+}
+
+func mergeThreeWayMode(baseMode, oursMode, theirsMode string) (string, bool) {
+	if oursMode == theirsMode {
+		return oursMode, false
+	}
+	if oursMode == baseMode {
+		return theirsMode, false
+	}
+	if theirsMode == baseMode {
+		return oursMode, false
+	}
+	return oursMode, true
 }
 
 // stageMergeResult stages all changed/added files from a three-way merge

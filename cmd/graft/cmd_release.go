@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/odvcencio/graft/pkg/pqc"
 	"github.com/odvcencio/graft/pkg/remote"
 	"github.com/odvcencio/graft/pkg/repo"
 	"github.com/spf13/cobra"
@@ -934,6 +935,9 @@ func signReleaseFiles(files []JSONReleaseManifestFile, signer repo.CommitSigner)
 		if err != nil {
 			return JSONReleaseSignOutput{}, fmt.Errorf("sign %s: %w", file.Path, err)
 		}
+		if strings.HasPrefix(signature, "pqcsig-v1:") {
+			out.SignatureFormat = "pqcsig-v1"
+		}
 		out.Files = append(out.Files, JSONReleaseSignatureFile{
 			Path:      file.Path,
 			SizeBytes: file.SizeBytes,
@@ -1082,7 +1086,14 @@ func verifyReleaseSignatureFile(baseDir string, file JSONReleaseSignatureFile, a
 	}
 	result.Algorithm = algorithm
 	result.SignerKey = fingerprint
-	if err := repo.VerifySSHSignature(releaseSignaturePayload(file), file.Signature, pubKeyData); err != nil {
+	payload := releaseSignaturePayload(file)
+	if strings.HasPrefix(file.Signature, "pqcsig-v1:") {
+		if _, err := pqc.Verify(payload, file.Signature); err != nil {
+			result.Status = "signature_invalid"
+			result.Error = err.Error()
+			return result
+		}
+	} else if err := repo.VerifySSHSignature(payload, file.Signature, pubKeyData); err != nil {
 		result.Status = "signature_invalid"
 		result.Error = err.Error()
 		return result
@@ -1103,24 +1114,63 @@ func verifyReleaseSignatureFile(baseDir string, file JSONReleaseSignatureFile, a
 }
 
 func releaseSignatureAllowed(pubKeyData []byte, allowedSigners map[string][]byte) (bool, string) {
+	if pqcPub, pqcErr := pqc.ParsePublicKeyAuthorized(pubKeyData); pqcErr == nil {
+		for name, authKeyBlock := range allowedSigners {
+			for _, line := range strings.Split(string(authKeyBlock), "\n") {
+				authKeyLine := []byte(strings.TrimSpace(line))
+				if len(authKeyLine) == 0 {
+					continue
+				}
+				allowedPQC, err := pqc.ParsePublicKeyAuthorized(authKeyLine)
+				if err != nil {
+					continue
+				}
+				if allowedPQC.Equal(pqcPub) {
+					return true, name
+				}
+			}
+		}
+		return false, ""
+	}
 	pubKey, _, _, _, err := ssh.ParseAuthorizedKey(pubKeyData)
 	if err != nil {
 		return false, ""
 	}
 	pubKeyBytes := pubKey.Marshal()
-	for name, authKeyLine := range allowedSigners {
-		allowedPub, _, _, _, err := ssh.ParseAuthorizedKey(authKeyLine)
-		if err != nil {
-			continue
-		}
-		if bytes.Equal(allowedPub.Marshal(), pubKeyBytes) {
-			return true, name
+	for name, authKeyBlock := range allowedSigners {
+		for _, line := range strings.Split(string(authKeyBlock), "\n") {
+			authKeyLine := []byte(strings.TrimSpace(line))
+			if len(authKeyLine) == 0 {
+				continue
+			}
+			allowedPub, _, _, _, err := ssh.ParseAuthorizedKey(authKeyLine)
+			if err != nil {
+				continue
+			}
+			if bytes.Equal(allowedPub.Marshal(), pubKeyBytes) {
+				return true, name
+			}
 		}
 	}
 	return false, ""
 }
 
 func releaseSignaturePublicKey(signature string) ([]byte, string, string, error) {
+	if strings.HasPrefix(signature, "pqcsig-v1:") {
+		parts := strings.SplitN(signature, ":", 4)
+		if len(parts) != 4 {
+			return nil, "", "", fmt.Errorf("invalid PQC signature format: expected 4 colon-separated parts")
+		}
+		pubBytes, err := base64.StdEncoding.DecodeString(parts[2])
+		if err != nil {
+			return nil, "", "", fmt.Errorf("decode PQC public key: %w", err)
+		}
+		pub, err := pqc.ParsePublicKeyBinary(pubBytes)
+		if err != nil {
+			return nil, "", "", fmt.Errorf("parse PQC public key: %w", err)
+		}
+		return pub.MarshalAuthorized(), parts[1], pub.Fingerprint(), nil
+	}
 	parts := strings.SplitN(signature, ":", 4)
 	if len(parts) != 4 {
 		return nil, "", "", fmt.Errorf("invalid signature format: expected 4 colon-separated parts")

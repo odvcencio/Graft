@@ -177,8 +177,14 @@ func fetchShallow(cmd *cobra.Command, r *repo.Repo, remoteName string, depth, de
 	}
 
 	if len(updatedRefs) == 0 {
+		if _, sidecarErr := client.FetchMissingSidecars(cmd.Context(), r.VectorPackDir()); sidecarErr != nil {
+			return fmt.Errorf("fetch: sync vector sidecars: %w", sidecarErr)
+		}
 		fmt.Fprintf(cmd.OutOrStdout(), "already up to date\n")
 		return nil
+	}
+	if _, sidecarErr := client.FetchMissingSidecars(cmd.Context(), r.VectorPackDir()); sidecarErr != nil {
+		return fmt.Errorf("fetch: sync vector sidecars: %w", sidecarErr)
 	}
 
 	for _, ru := range updatedRefs {

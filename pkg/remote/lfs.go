@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -150,8 +151,9 @@ func (lc *LFSClient) Upload(ctx context.Context, action LFSAction, content io.Re
 	for k, v := range action.Header {
 		req.Header.Set(k, v)
 	}
-	// Apply default auth if the action did not provide Authorization.
-	if req.Header.Get("Authorization") == "" {
+	// Apply default auth ONLY when the action href shares the same origin as the
+	// configured LFS remote so tokens are never disclosed to external object storage.
+	if req.Header.Get("Authorization") == "" && sameHTTPOrigin(lc.BaseURL, action.Href) {
 		lc.applyAuth(req)
 	}
 
@@ -185,7 +187,7 @@ func (lc *LFSClient) Download(ctx context.Context, action LFSAction) (io.ReadClo
 	for k, v := range action.Header {
 		req.Header.Set(k, v)
 	}
-	if req.Header.Get("Authorization") == "" {
+	if req.Header.Get("Authorization") == "" && sameHTTPOrigin(lc.BaseURL, action.Href) {
 		lc.applyAuth(req)
 	}
 
@@ -210,6 +212,15 @@ func (lc *LFSClient) Download(ctx context.Context, action LFSAction) (io.ReadClo
 type limitedReadCloser struct {
 	io.Reader
 	io.Closer
+}
+
+func sameHTTPOrigin(baseRaw, targetRaw string) bool {
+	base, err1 := url.Parse(strings.TrimSpace(baseRaw))
+	target, err2 := url.Parse(strings.TrimSpace(targetRaw))
+	if err1 != nil || err2 != nil || base.Scheme == "" || target.Scheme == "" {
+		return false
+	}
+	return strings.EqualFold(base.Scheme, target.Scheme) && strings.EqualFold(base.Host, target.Host)
 }
 
 func (lc *LFSClient) applyAuth(req *http.Request) {

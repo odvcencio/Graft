@@ -174,6 +174,11 @@ func newCloneCmd() *cobra.Command {
 				fmt.Fprintf(cmd.OutOrStdout(), "fetched %d LFS objects\n", lfsCount)
 			}
 
+			// Fetch GTQV pack vector sidecars when supported by the remote.
+			if _, sidecarErr := client.FetchMissingSidecars(cmd.Context(), r.VectorPackDir()); sidecarErr != nil {
+				return fmt.Errorf("clone: sync vector sidecars: %w", sidecarErr)
+			}
+
 			fmt.Fprintf(cmd.OutOrStdout(), "cloned %s into %s\n", remoteSource, absDest)
 			return syncModulesAfterClone(cmd, absDest, noModules)
 		},

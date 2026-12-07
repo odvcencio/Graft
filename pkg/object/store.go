@@ -123,6 +123,10 @@ func (s *Store) Write(objType ObjectType, data []byte) (Hash, error) {
 		os.Remove(tmpName)
 		return "", fmt.Errorf("object write rename: %w", err)
 	}
+	if dirFile, err := os.Open(dir); err == nil {
+		_ = dirFile.Sync()
+		_ = dirFile.Close()
+	}
 
 	return h, nil
 }

@@ -28,6 +28,15 @@ type PackFile struct {
 	EntityTrailer *PackEntityTrailer
 }
 
+const (
+	// MaxPackEntries caps the number of entries ReadPack will allocate/decode.
+	MaxPackEntries uint32 = 500_000
+	// MaxPackEntryBytes caps the inflated size of any single pack entry.
+	MaxPackEntryBytes uint64 = 128 << 20 // 128 MiB
+	// MaxPackTotalBytes caps total inflated bytes decoded from a single pack.
+	MaxPackTotalBytes uint64 = 512 << 20 // 512 MiB
+)
+
 // ReadPack parses a full pack file byte slice, verifies trailer checksum, and
 // returns decoded entries.
 func ReadPack(data []byte) (*PackFile, error) {
@@ -39,14 +48,28 @@ func ReadPack(data []byte) (*PackFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	if header.NumObjects > MaxPackEntries {
+		return nil, fmt.Errorf("pack entry count %d exceeds limit %d", header.NumObjects, MaxPackEntries)
+	}
 
 	offset := packHeaderSize
-	entries := make([]PackEntry, 0, header.NumObjects)
+	initialCap := int(header.NumObjects)
+	if initialCap > 4096 {
+		initialCap = 4096
+	}
+	entries := make([]PackEntry, 0, initialCap)
+	var totalInflated uint64
 	for i := uint32(0); i < header.NumObjects; i++ {
 		entryOffset := offset
 		objType, size, n, err := decodePackEntryHeaderStrict(data[offset:])
 		if err != nil {
 			return nil, fmt.Errorf("entry %d: %w", i, err)
+		}
+		if size > MaxPackEntryBytes {
+			return nil, fmt.Errorf("entry %d: inflated size %d exceeds limit %d", i, size, MaxPackEntryBytes)
+		}
+		if size > MaxPackTotalBytes-totalInflated {
+			return nil, fmt.Errorf("entry %d: total inflated pack size exceeds limit %d", i, MaxPackTotalBytes)
 		}
 		offset += n
 		if offset >= len(data) {
@@ -75,10 +98,14 @@ func ReadPack(data []byte) (*PackFile, error) {
 		if err != nil {
 			return nil, fmt.Errorf("entry %d: zlib reader: %w", i, err)
 		}
-		raw, err := io.ReadAll(zr)
+		raw, err := io.ReadAll(io.LimitReader(zr, int64(size)+1))
 		if err != nil {
 			_ = zr.Close()
 			return nil, fmt.Errorf("entry %d: decompress: %w", i, err)
+		}
+		if uint64(len(raw)) > size {
+			_ = zr.Close()
+			return nil, fmt.Errorf("entry %d: inflated payload exceeds declared size %d", i, size)
 		}
 		if err := zr.Close(); err != nil {
 			return nil, fmt.Errorf("entry %d: close zlib stream: %w", i, err)
@@ -86,6 +113,7 @@ func ReadPack(data []byte) (*PackFile, error) {
 		if uint64(len(raw)) != size {
 			return nil, fmt.Errorf("entry %d: size mismatch header=%d decoded=%d", i, size, len(raw))
 		}
+		totalInflated += uint64(len(raw))
 
 		consumed := len(data[offset:]) - sub.Len()
 		offset += consumed
@@ -206,6 +234,9 @@ func ResolvePackEntries(entries []PackEntry) ([]PackEntry, error) {
 				if err != nil {
 					return nil, fmt.Errorf("entry %d: apply ofs-delta: %w", i, err)
 				}
+				if uint64(len(out)) > MaxPackEntryBytes {
+					return nil, fmt.Errorf("entry %d: resolved ofs-delta size %d exceeds limit %d", i, len(out), MaxPackEntryBytes)
+				}
 				r := entry
 				r.Type = resolved[baseIndex].Type
 				r.Data = out
@@ -224,6 +255,9 @@ func ResolvePackEntries(entries []PackEntry) ([]PackEntry, error) {
 				out, err := applyDelta(resolved[baseIndex].Data, entry.Data)
 				if err != nil {
 					return nil, fmt.Errorf("entry %d: apply ref-delta: %w", i, err)
+				}
+				if uint64(len(out)) > MaxPackEntryBytes {
+					return nil, fmt.Errorf("entry %d: resolved ref-delta size %d exceeds limit %d", i, len(out), MaxPackEntryBytes)
 				}
 				r := entry
 				r.Type = resolved[baseIndex].Type

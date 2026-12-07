@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/odvcencio/graft/pkg/object"
@@ -228,34 +229,74 @@ func (r *Repo) verifyTagSignature(name string, signers map[string][]byte, requir
 	return result, nil
 }
 
-// VerifyBranchSignatures walks the current branch history (up to limit
-// commits) and verifies each signature. Returns results newest-first.
+// WalkReachableCommits walks commits reachable from head across all parents
+// (BFS, newest-first). If limit > 0, at most limit commits are returned;
+// limit <= 0 walks the full reachable DAG.
+func (r *Repo) WalkReachableCommits(head object.Hash, limit int) ([]object.Hash, error) {
+	if head == "" {
+		return nil, nil
+	}
+	shallowSet := make(map[object.Hash]bool)
+	if data, err := os.ReadFile(filepath.Join(r.GraftDir, "shallow")); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			if h := strings.TrimSpace(line); h != "" {
+				shallowSet[object.Hash(h)] = true
+			}
+		}
+	}
+
+	visited := make(map[object.Hash]bool)
+	queue := []object.Hash{head}
+	visited[head] = true
+	var hashes []object.Hash
+
+	for len(queue) > 0 {
+		if limit > 0 && len(hashes) >= limit {
+			break
+		}
+		current := queue[0]
+		queue = queue[1:]
+
+		commit, err := r.Store.ReadCommit(current)
+		if err != nil {
+			return nil, fmt.Errorf("read commit %s: %w", current, err)
+		}
+		hashes = append(hashes, current)
+		if shallowSet[current] {
+			continue
+		}
+		for _, parent := range commit.Parents {
+			if parent == "" || visited[parent] {
+				continue
+			}
+			visited[parent] = true
+			queue = append(queue, parent)
+		}
+	}
+	return hashes, nil
+}
+
+// VerifyBranchSignatures walks the current branch history across all parents
+// (up to limit commits, or full history when limit <= 0) and verifies each
+// signature.
 func (r *Repo) VerifyBranchSignatures(limit int) ([]VerificationResult, error) {
 	head, err := r.ResolveRef("HEAD")
 	if err != nil {
 		return nil, fmt.Errorf("verify branch: resolve HEAD: %w", err)
 	}
 
-	commits, err := r.Log(head, limit)
+	hashes, err := r.WalkReachableCommits(head, limit)
 	if err != nil {
-		return nil, fmt.Errorf("verify branch: log: %w", err)
+		return nil, fmt.Errorf("verify branch: %w", err)
 	}
 
-	// We need the commit hashes. Log returns CommitObj but not hashes directly.
-	// Walk again using the hash chain.
-	results := make([]VerificationResult, 0, len(commits))
-	current := head
-	for i := 0; i < len(commits); i++ {
+	results := make([]VerificationResult, 0, len(hashes))
+	for _, current := range hashes {
 		vr, err := r.VerifyCommitSignature(current)
 		if err != nil {
 			return nil, err
 		}
 		results = append(results, *vr)
-
-		if len(commits[i].Parents) == 0 {
-			break
-		}
-		current = commits[i].Parents[0]
 	}
 
 	return results, nil
@@ -294,8 +335,14 @@ func LoadAllowedSigners(path string) (map[string][]byte, error) {
 
 		email := fields[0]
 		// The authorized_keys format is: <key-type> <key-data>
+		// Preserve multiple keys per principal (newline-separated) so overlapping
+		// key rotation works without newer lines clobbering older keys.
 		authKeysLine := fields[1] + " " + fields[2]
-		signers[email] = []byte(authKeysLine)
+		if existing, ok := signers[email]; ok && len(existing) > 0 {
+			signers[email] = append(append(existing, '\n'), []byte(authKeysLine)...)
+		} else {
+			signers[email] = []byte(authKeysLine)
+		}
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -390,16 +437,19 @@ func signatureAllowedPQC(pub *pqc.HybridPublicKey, signers map[string][]byte) (b
 	if pub == nil {
 		return false, ""
 	}
-	for email, authKeyLine := range signers {
-		if !pqc.IsAuthorizedPQCKey(authKeyLine) {
-			continue
-		}
-		allowedPub, err := pqc.ParsePublicKeyAuthorized(authKeyLine)
-		if err != nil {
-			continue
-		}
-		if pub.Equal(allowedPub) {
-			return true, email
+	for email, authKeyBlock := range signers {
+		for _, line := range strings.Split(string(authKeyBlock), "\n") {
+			authKeyLine := []byte(strings.TrimSpace(line))
+			if len(authKeyLine) == 0 || !pqc.IsAuthorizedPQCKey(authKeyLine) {
+				continue
+			}
+			allowedPub, err := pqc.ParsePublicKeyAuthorized(authKeyLine)
+			if err != nil {
+				continue
+			}
+			if pub.Equal(allowedPub) {
+				return true, email
+			}
 		}
 	}
 	return false, ""
@@ -411,13 +461,19 @@ func signatureAllowed(pubKeyData []byte, signers map[string][]byte) (bool, strin
 		return false, ""
 	}
 	pubMarshaled := pub.Marshal()
-	for email, authKeyLine := range signers {
-		allowedPub, _, _, _, err := ssh.ParseAuthorizedKey(authKeyLine)
-		if err != nil {
-			continue
-		}
-		if string(allowedPub.Marshal()) == string(pubMarshaled) {
-			return true, email
+	for email, authKeyBlock := range signers {
+		for _, line := range strings.Split(string(authKeyBlock), "\n") {
+			authKeyLine := []byte(strings.TrimSpace(line))
+			if len(authKeyLine) == 0 {
+				continue
+			}
+			allowedPub, _, _, _, err := ssh.ParseAuthorizedKey(authKeyLine)
+			if err != nil {
+				continue
+			}
+			if string(allowedPub.Marshal()) == string(pubMarshaled) {
+				return true, email
+			}
 		}
 	}
 	return false, ""
