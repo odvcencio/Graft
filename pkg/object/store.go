@@ -61,6 +61,9 @@ func (s *Store) objectPath(h Hash) string {
 // Has reports whether the store contains an object with the given hash
 // (either directly as a loose/packed object or as a chunk-backed blob).
 func (s *Store) Has(h Hash) bool {
+	if ValidateHash(string(h)) != nil {
+		return false
+	}
 	if _, err := os.Stat(s.objectPath(h)); err == nil {
 		return true
 	}
@@ -128,6 +131,9 @@ func (s *Store) Write(objType ObjectType, data []byte) (Hash, error) {
 // For deduplicated v2 repositories, blobs backed by an EntityListObj are
 // reconstructed deterministically and SHA-256 verified on demand.
 func (s *Store) Read(h Hash) (ObjectType, []byte, error) {
+	if err := ValidateHash(string(h)); err != nil {
+		return "", nil, fmt.Errorf("object read: %w", err)
+	}
 	objType, content, err := s.readLoose(h)
 	if err == nil {
 		return objType, content, nil
@@ -151,6 +157,9 @@ func (s *Store) Read(h Hash) (ObjectType, []byte, error) {
 }
 
 func (s *Store) readLoose(h Hash) (ObjectType, []byte, error) {
+	if err := ValidateHash(string(h)); err != nil {
+		return "", nil, fmt.Errorf("object read: %w", err)
+	}
 	onDisk, err := os.ReadFile(s.objectPath(h))
 	if err != nil {
 		return "", nil, fmt.Errorf("object read %s: %w", h, err)

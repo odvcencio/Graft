@@ -13,6 +13,7 @@ func newVerifyCmd() *cobra.Command {
 	var signatures bool
 	var jsonFlag bool
 	var requireSigned bool
+	var requirePQC bool
 	var allowedSignersPath string
 
 	cmd := &cobra.Command{
@@ -26,10 +27,10 @@ func newVerifyCmd() *cobra.Command {
 			}
 
 			if signatures {
-				return verifyBranchSignatures(cmd, r, jsonFlag, requireSigned, allowedSignersPath)
+				return verifyBranchSignatures(cmd, r, jsonFlag, requireSigned || requirePQC, requirePQC, allowedSignersPath)
 			}
-			if requireSigned || strings.TrimSpace(allowedSignersPath) != "" {
-				return usageError(cmd, fmt.Errorf("--require-signed and --allowed-signers require --signatures"))
+			if requireSigned || requirePQC || strings.TrimSpace(allowedSignersPath) != "" {
+				return usageError(cmd, fmt.Errorf("--require-signed, --require-pqc, and --allowed-signers require --signatures"))
 			}
 
 			// Default: verify object store and repository metadata integrity.
@@ -72,7 +73,8 @@ func newVerifyCmd() *cobra.Command {
 
 	cmd.Flags().BoolVar(&signatures, "signatures", false, "Verify commit signatures on current branch (up to 100)")
 	cmd.Flags().BoolVar(&requireSigned, "require-signed", false, "fail if any checked commit is unsigned or has an invalid signature")
-	cmd.Flags().StringVar(&allowedSignersPath, "allowed-signers", "", "OpenSSH allowed_signers file for trusted commit keys")
+	cmd.Flags().BoolVar(&requirePQC, "require-pqc", false, "fail unless every checked commit carries a valid post-quantum hybrid signature")
+	cmd.Flags().StringVar(&allowedSignersPath, "allowed-signers", "", "OpenSSH/PQC allowed_signers file for trusted commit keys")
 	cmd.Flags().BoolVar(&jsonFlag, "json", false, "output in JSON format")
 
 	// Add the "commit" subcommand.
@@ -85,6 +87,7 @@ func newVerifyCmd() *cobra.Command {
 func newVerifyCommitCmd() *cobra.Command {
 	var jsonFlag bool
 	var requireSigned bool
+	var requirePQC bool
 	var allowedSignersPath string
 
 	cmd := &cobra.Command{
@@ -103,21 +106,21 @@ func newVerifyCommitCmd() *cobra.Command {
 				return err
 			}
 			results := []repo.VerificationResult{*result}
-			ok := signatureResultsOK(results, requireSigned)
+			ok := signatureResultsOKWithPQC(results, requireSigned || requirePQC, requirePQC)
 
 			if jsonFlag {
-				if err := writeJSON(cmd.OutOrStdout(), signatureResultsToJSON(results, ok, requireSigned, allowedSignersPath)); err != nil {
+				if err := writeJSON(cmd.OutOrStdout(), signatureResultsToJSON(results, ok, requireSigned || requirePQC, allowedSignersPath)); err != nil {
 					return err
 				}
 				if !ok {
-					return verificationFailureError(signatureVerificationError(results, requireSigned))
+					return verificationFailureError(signatureVerificationErrorWithPQC(results, requireSigned || requirePQC, requirePQC))
 				}
 				return nil
 			}
 
 			printVerificationResult(cmd, result)
 			if !ok {
-				return verificationFailureError(signatureVerificationError(results, requireSigned))
+				return verificationFailureError(signatureVerificationErrorWithPQC(results, requireSigned || requirePQC, requirePQC))
 			}
 			return nil
 		},
@@ -125,7 +128,8 @@ func newVerifyCommitCmd() *cobra.Command {
 
 	cmd.Flags().BoolVar(&jsonFlag, "json", false, "output in JSON format")
 	cmd.Flags().BoolVar(&requireSigned, "require-signed", false, "fail if the commit is unsigned or has an invalid signature")
-	cmd.Flags().StringVar(&allowedSignersPath, "allowed-signers", "", "OpenSSH allowed_signers file for trusted commit keys")
+	cmd.Flags().BoolVar(&requirePQC, "require-pqc", false, "fail unless the commit carries a valid post-quantum hybrid signature")
+	cmd.Flags().StringVar(&allowedSignersPath, "allowed-signers", "", "OpenSSH/PQC allowed_signers file for trusted commit keys")
 
 	return cmd
 }
@@ -188,19 +192,19 @@ func newVerifyPushLimitsCmd() *cobra.Command {
 	return cmd
 }
 
-func verifyBranchSignatures(cmd *cobra.Command, r *repo.Repo, jsonFlag bool, requireSigned bool, allowedSignersPath string) error {
+func verifyBranchSignatures(cmd *cobra.Command, r *repo.Repo, jsonFlag bool, requireSigned bool, requirePQC bool, allowedSignersPath string) error {
 	results, err := collectBranchSignatureResults(r, 100, allowedSignersPath)
 	if err != nil {
 		return err
 	}
-	ok := signatureResultsOK(results, requireSigned)
+	ok := signatureResultsOKWithPQC(results, requireSigned, requirePQC)
 
 	if jsonFlag {
 		if err := writeJSON(cmd.OutOrStdout(), signatureResultsToJSON(results, ok, requireSigned, allowedSignersPath)); err != nil {
 			return err
 		}
 		if !ok {
-			return verificationFailureError(signatureVerificationError(results, requireSigned))
+			return verificationFailureError(signatureVerificationErrorWithPQC(results, requireSigned, requirePQC))
 		}
 		return nil
 	}
@@ -209,7 +213,7 @@ func verifyBranchSignatures(cmd *cobra.Command, r *repo.Repo, jsonFlag bool, req
 		printVerificationResult(cmd, &results[i])
 	}
 	if !ok {
-		return verificationFailureError(signatureVerificationError(results, requireSigned))
+		return verificationFailureError(signatureVerificationErrorWithPQC(results, requireSigned, requirePQC))
 	}
 	return nil
 }
@@ -351,11 +355,18 @@ func summarizeSignatureResults(results []repo.VerificationResult) signatureSumma
 }
 
 func signatureResultsOK(results []repo.VerificationResult, requireSigned bool) bool {
+	return signatureResultsOKWithPQC(results, requireSigned, false)
+}
+
+func signatureResultsOKWithPQC(results []repo.VerificationResult, requireSigned, requirePQC bool) bool {
 	for _, result := range results {
 		if result.Valid {
+			if requirePQC && !result.QuantumResistant {
+				return false
+			}
 			continue
 		}
-		if result.Unsigned && !requireSigned {
+		if result.Unsigned && !requireSigned && !requirePQC {
 			continue
 		}
 		return false
@@ -364,13 +375,28 @@ func signatureResultsOK(results []repo.VerificationResult, requireSigned bool) b
 }
 
 func signatureVerificationError(results []repo.VerificationResult, requireSigned bool) error {
+	return signatureVerificationErrorWithPQC(results, requireSigned, false)
+}
+
+func signatureVerificationErrorWithPQC(results []repo.VerificationResult, requireSigned, requirePQC bool) error {
 	summary := summarizeSignatureResults(results)
 	var problems []string
 	if summary.invalid > 0 {
 		problems = append(problems, fmt.Sprintf("%d invalid or untrusted signature(s)", summary.invalid))
 	}
-	if requireSigned && summary.unsigned > 0 {
+	if (requireSigned || requirePQC) && summary.unsigned > 0 {
 		problems = append(problems, fmt.Sprintf("%d unsigned commit(s)", summary.unsigned))
+	}
+	if requirePQC {
+		nonPQC := 0
+		for _, r := range results {
+			if r.Valid && !r.QuantumResistant {
+				nonPQC++
+			}
+		}
+		if nonPQC > 0 {
+			problems = append(problems, fmt.Sprintf("%d non-PQC classical signature(s)", nonPQC))
+		}
 	}
 	if len(problems) == 0 {
 		return fmt.Errorf("verify signatures: signature policy failed")

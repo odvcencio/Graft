@@ -67,6 +67,7 @@ func newAuthCmd() *cobra.Command {
 		Short: "Authenticate graft with Orchard and manage user credentials",
 	}
 	cmd.AddCommand(newAuthSetupCmd())
+	cmd.AddCommand(newAuthKeygenCmd())
 	cmd.AddCommand(newAuthSSHLoginCmd())
 	cmd.AddCommand(newAuthBootstrapSSHCmd())
 	cmd.AddCommand(newAuthRegisterSSHKeyCmd())

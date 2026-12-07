@@ -247,10 +247,17 @@ func (c *Coordinator) appendFeedCounted(event FeedEvent) (int, error) {
 			}
 		}
 
+		ts := time.Now().UTC()
+		if parentHash != "" {
+			if parentEntry, ok := c.readFeedEntry(parentHash); ok && !ts.After(parentEntry.Timestamp) {
+				ts = parentEntry.Timestamp.Add(time.Nanosecond)
+			}
+		}
+
 		entry := FeedEntry{
 			Parent:       string(parentHash),
 			Event:        event,
-			Timestamp:    time.Now().UTC(),
+			Timestamp:    ts,
 			ObservedTips: observedTips,
 			Epoch:        currentEpoch,
 		}
