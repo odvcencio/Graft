@@ -177,6 +177,7 @@ type mcpServer struct {
 	writer        io.Writer
 	log           *log.Logger
 	outMu         sync.Mutex
+	useNDJSON     bool
 	withCodeintel bool
 	watch         bool
 	relayURL      string
@@ -205,13 +206,16 @@ func (s *mcpServer) run() error {
 		}
 	}
 	for {
-		payload, err := mcpReadFramedMessage(s.reader)
+		payload, ndjson, err := mcpReadMessageAuto(s.reader)
 		if err != nil {
 			if err == io.EOF {
 				return nil
 			}
 			return err
 		}
+		s.outMu.Lock()
+		s.useNDJSON = ndjson
+		s.outMu.Unlock()
 
 		var request mcpRPCRequest
 		if err := json.Unmarshal(payload, &request); err != nil {
@@ -429,12 +433,64 @@ func (s *mcpServer) writeFramed(payload []byte) error {
 	s.outMu.Lock()
 	defer s.outMu.Unlock()
 
+	if s.useNDJSON {
+		if _, err := s.writer.Write(payload); err != nil {
+			return err
+		}
+		_, err := s.writer.Write([]byte{'\n'})
+		return err
+	}
+
 	header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(payload))
 	if _, err := io.WriteString(s.writer, header); err != nil {
 		return err
 	}
 	_, err := s.writer.Write(payload)
 	return err
+}
+
+// mcpReadMessageAuto reads either a standard MCP 2024-11-05 newline-delimited
+// JSON-RPC message or a Content-Length framed message, bounded by mcpMaxBodyBytes.
+func mcpReadMessageAuto(reader *bufio.Reader) ([]byte, bool, error) {
+	for {
+		b, err := reader.ReadByte()
+		if err != nil {
+			return nil, false, err
+		}
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			continue
+		}
+		if err := reader.UnreadByte(); err != nil {
+			return nil, false, err
+		}
+		if b == '{' || b == '[' {
+			line, err := readBoundedLine(reader, mcpMaxFrameBytes)
+			if err != nil {
+				return nil, true, err
+			}
+			return bytes.TrimSpace(line), true, nil
+		}
+		payload, err := mcpReadFramedMessage(reader)
+		return payload, false, err
+	}
+}
+
+func readBoundedLine(reader *bufio.Reader, maxBytes int) ([]byte, error) {
+	var out []byte
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		if len(out)+len(chunk) > maxBytes {
+			return nil, fmt.Errorf("MCP message exceeds %d bytes", maxBytes)
+		}
+		out = append(out, chunk...)
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		return out, nil
+	}
 }
 
 func mcpReadFramedMessage(reader *bufio.Reader) ([]byte, error) {

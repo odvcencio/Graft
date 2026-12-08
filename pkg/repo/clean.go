@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 // CleanOptions controls the behaviour of Clean and CleanDryRun.
@@ -81,9 +82,24 @@ func (r *Repo) collectCleanPaths(opts CleanOptions) ([]string, error) {
 			return nil
 		}
 
-		// Always skip .graft/ and .git/ directories.
-		if d.IsDir() && (rel == ".graft" || rel == ".git") {
-			return fs.SkipDir
+		// Always protect VCS control entries (.graft, .got, .git) regardless of
+		// whether they are directories or linked-worktree pointer files.
+		base := d.Name()
+		if strings.EqualFold(base, ".graft") || strings.EqualFold(base, ".got") || strings.EqualFold(base, ".git") {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+
+		// Do not descend into nested repositories.
+		if d.IsDir() {
+			if _, err := os.Lstat(filepath.Join(path, ".graft")); err == nil {
+				return fs.SkipDir
+			}
+			if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {
+				return fs.SkipDir
+			}
 		}
 
 		ignored := ic.IsIgnored(rel)

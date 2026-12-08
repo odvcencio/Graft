@@ -496,7 +496,7 @@ func (r *Repo) commitFromStagingLocked(p commitStagingParams) (commitHash object
 	if err != nil {
 		return "", fmt.Errorf("read staging: %w", err)
 	}
-	if len(stg.Entries) == 0 {
+	if len(stg.Entries) == 0 && len(p.Parents) == 0 {
 		return "", fmt.Errorf("nothing staged")
 	}
 

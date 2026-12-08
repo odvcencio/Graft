@@ -145,12 +145,36 @@ func (r *Repo) StoreLFSObject(data []byte) (string, error) {
 	return oid, nil
 }
 
-// ReadLFSObject reads content from the LFS store for the given OID.
+// ReadLFSObject reads content from the LFS store for the given OID after
+// strictly validating the OID syntax, confining the read under .graft/lfs/objects,
+// and verifying the SHA-256 digest of the stored bytes.
 func (r *Repo) ReadLFSObject(oid string) ([]byte, error) {
-	objPath := r.LFSObjectPath(oid)
-	data, err := os.ReadFile(objPath)
+	if err := validateLFSObjectID(oid); err != nil {
+		return nil, fmt.Errorf("read lfs object: %w", err)
+	}
+	lfsObjectsRoot := filepath.Join(r.GraftDir, "lfs", "objects")
+	root, err := os.OpenRoot(lfsObjectsRoot)
 	if err != nil {
 		return nil, fmt.Errorf("read lfs object %s: %w", oid, err)
+	}
+	defer root.Close()
+
+	rel := filepath.Join(oid[:2], oid[2:])
+	info, err := root.Lstat(rel)
+	if err != nil {
+		return nil, fmt.Errorf("read lfs object %s: %w", oid, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("read lfs object %s: not a regular file", oid)
+	}
+	data, err := root.ReadFile(rel)
+	if err != nil {
+		return nil, fmt.Errorf("read lfs object %s: %w", oid, err)
+	}
+	sum := sha256.Sum256(data)
+	actual := hex.EncodeToString(sum[:])
+	if actual != oid {
+		return nil, fmt.Errorf("read lfs object %s: digest mismatch (got %s)", oid, actual)
 	}
 	return data, nil
 }
@@ -158,6 +182,9 @@ func (r *Repo) ReadLFSObject(oid string) ([]byte, error) {
 // LFSObjectPath returns the filesystem path for an LFS object given its OID.
 // The layout is .graft/lfs/objects/<oid[:2]>/<oid[2:]>.
 func (r *Repo) LFSObjectPath(oid string) string {
+	if err := validateLFSObjectID(oid); err != nil {
+		return ""
+	}
 	return filepath.Join(r.GraftDir, "lfs", "objects", oid[:2], oid[2:])
 }
 
@@ -194,9 +221,10 @@ func (r *Repo) LFSStatus() ([]LFSFileStatus, error) {
 		}
 
 		hasContent := false
-		objPath := r.LFSObjectPath(ptr.OID)
-		if _, statErr := os.Stat(objPath); statErr == nil {
-			hasContent = true
+		if objPath := r.LFSObjectPath(ptr.OID); objPath != "" {
+			if _, statErr := os.Stat(objPath); statErr == nil {
+				hasContent = true
+			}
 		}
 
 		result = append(result, LFSFileStatus{
@@ -281,6 +309,14 @@ func (r *Repo) PushLFSObjects(ctx context.Context, lfsClient *remote.LFSClient, 
 		return 0, nil
 	}
 
+	requested := make(map[string]int64, len(batchObjects))
+	for _, bo := range batchObjects {
+		if err := validateLFSObjectID(bo.OID); err != nil {
+			return 0, fmt.Errorf("push lfs objects: %w", err)
+		}
+		requested[bo.OID] = bo.Size
+	}
+
 	batchResp, err := lfsClient.BatchRequest(ctx, remote.LFSBatchRequest{
 		Operation: "upload",
 		Objects:   batchObjects,
@@ -289,23 +325,47 @@ func (r *Repo) PushLFSObjects(ctx context.Context, lfsClient *remote.LFSClient, 
 		return 0, fmt.Errorf("push lfs objects: batch request: %w", err)
 	}
 
+	// Validate the entire server response against the requested object set before reading any local file.
+	seenResp := make(map[string]struct{}, len(batchResp.Objects))
+	for _, obj := range batchResp.Objects {
+		if err := validateLFSObjectID(obj.OID); err != nil {
+			return 0, fmt.Errorf("push lfs objects: server returned invalid OID: %w", err)
+		}
+		expectedSize, wasRequested := requested[obj.OID]
+		if !wasRequested {
+			return 0, fmt.Errorf("push lfs objects: server returned unrequested OID %s", obj.OID)
+		}
+		if _, dup := seenResp[obj.OID]; dup {
+			return 0, fmt.Errorf("push lfs objects: server returned duplicate OID %s", obj.OID)
+		}
+		seenResp[obj.OID] = struct{}{}
+		if obj.Error != nil {
+			return 0, fmt.Errorf("push lfs objects: server rejected %s (code %d): %s", obj.OID, obj.Error.Code, obj.Error.Message)
+		}
+		if obj.Size != expectedSize {
+			return 0, fmt.Errorf("push lfs objects: size mismatch for %s (requested %d, server %d)", obj.OID, expectedSize, obj.Size)
+		}
+	}
+
 	uploaded := 0
 	for _, obj := range batchResp.Objects {
-		if obj.Error != nil {
-			continue // server rejected this object; skip
-		}
 		uploadAction, ok := obj.Actions["upload"]
 		if !ok {
 			continue // server already has it
 		}
 
-		content, err := r.ReadLFSObject(obj.OID)
+		// Use the locally validated requested OID to read the object.
+		localOID := obj.OID
+		content, err := r.ReadLFSObject(localOID)
 		if err != nil {
-			return uploaded, fmt.Errorf("push lfs objects: read %s: %w", obj.OID, err)
+			return uploaded, fmt.Errorf("push lfs objects: read %s: %w", localOID, err)
+		}
+		if int64(len(content)) != requested[localOID] {
+			return uploaded, fmt.Errorf("push lfs objects: local size mismatch for %s (got %d, want %d)", localOID, len(content), requested[localOID])
 		}
 
 		if err := lfsClient.Upload(ctx, uploadAction, bytes.NewReader(content), int64(len(content))); err != nil {
-			return uploaded, fmt.Errorf("push lfs objects: upload %s: %w", obj.OID, err)
+			return uploaded, fmt.Errorf("push lfs objects: upload %s: %w", localOID, err)
 		}
 		uploaded++
 	}

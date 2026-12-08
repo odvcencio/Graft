@@ -244,8 +244,9 @@ func NewClientWithOptions(remoteURL string, opts ClientOptions) (*Client, error)
 	return &Client{
 		endpoint: endpoint,
 		httpClient: &http.Client{
-			Timeout:   opts.Timeout,
-			Transport: pqc.NewHTTPRoundTripper(),
+			Timeout:       opts.Timeout,
+			Transport:     pqc.NewHTTPRoundTripper(),
+			CheckRedirect: strictOriginRedirectPolicy(endpoint.BaseURL),
 		},
 		token:       token,
 		user:        user,

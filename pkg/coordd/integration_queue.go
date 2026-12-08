@@ -560,10 +560,40 @@ func (q *IntegrationQueue) publishReceipt(ctx context.Context, receipt *Integrat
 		if err := ctx.Err(); err != nil {
 			receipt.Status, receipt.Error = "failed", err.Error()
 		} else {
+			// Persist a durable prepared intent record BEFORE advancing the ref so
+			// a crash between UpdateRefCAS and final receipt write is recoverable.
+			prepared := *receipt
+			prepared.Status = "integrating"
+			if err := writeIntegrationReceiptsAtomic(dir, name, append(append([]IntegrationReceipt(nil), history...), prepared)); err != nil {
+				return err
+			}
 			q.advanceRef(receipt)
 		}
 	}
 	writeErr := json.NewEncoder(f).Encode(append(history, *receipt))
+	if writeErr == nil {
+		writeErr = f.Sync()
+	}
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), name); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+func writeIntegrationReceiptsAtomic(dir, name string, receipts []IntegrationReceipt) error {
+	f, err := os.CreateTemp(dir, "integration_receipts.intent.*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	writeErr := json.NewEncoder(f).Encode(receipts)
 	if writeErr == nil {
 		writeErr = f.Sync()
 	}

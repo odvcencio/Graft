@@ -21,13 +21,22 @@ import (
 //  5. Write all files from target tree to working directory.
 //  6. Update staging to match the new tree.
 //  7. Update HEAD (symbolic ref for branch, raw hash for detached).
+// CheckoutOptions configures optional behaviors during Checkout.
+type CheckoutOptions struct {
+	SkipModuleSync bool
+}
+
 func (r *Repo) Checkout(target string) error {
+	return r.CheckoutWithOptions(target, CheckoutOptions{})
+}
+
+func (r *Repo) CheckoutWithOptions(target string, opts CheckoutOptions) error {
 	return r.withRepositoryLock("checkout", func() error {
-		return r.checkout(target)
+		return r.checkout(target, opts)
 	})
 }
 
-func (r *Repo) checkout(target string) (err error) {
+func (r *Repo) checkout(target string, opts CheckoutOptions) (err error) {
 	var tx *Transaction
 	defer func() {
 		if err != nil && tx != nil {
@@ -161,6 +170,15 @@ func (r *Repo) checkout(target string) (err error) {
 			continue // sidecar files are not tracked in staging
 		}
 		if sparseEnabled && !r.matchesSparsePatterns(f.Path) {
+			stg.Entries[f.Path] = &StagingEntry{
+				Path:           f.Path,
+				BlobHash:       f.BlobHash,
+				EntityListHash: f.EntityListHash,
+				Mode:           normalizeFileMode(f.Mode),
+				SkipWorktree:   true,
+				ModTime:        0,
+				Size:           -1,
+			}
 			continue
 		}
 
@@ -199,10 +217,12 @@ func (r *Repo) checkout(target string) (err error) {
 	// 8. Restore sidecar directories (.gts/) from the committed tree.
 	r.restoreSidecarsFromTree(commit.TreeHash)
 
-	// Sync modules if the new commit has module configuration.
+	// Sync modules if the new commit has module configuration and sync wasn't disabled.
 	// Module sync failure is non-fatal during checkout — the user can retry
 	// with 'graft module sync'.
-	_ = r.ModuleSync()
+	if !opts.SkipModuleSync {
+		_ = r.ModuleSync()
+	}
 
 	r.GitShadowCheckout(target)
 

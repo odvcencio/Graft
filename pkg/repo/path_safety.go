@@ -52,7 +52,7 @@ func validateRepoPathElement(name string) error {
 	if strings.ContainsAny(name, "\t\r\n") {
 		return fmt.Errorf("path segment %q contains disallowed control/delimiter character", name)
 	}
-	if strings.EqualFold(name, ".graft") || strings.EqualFold(name, ".got") {
+	if strings.EqualFold(name, ".graft") || strings.EqualFold(name, ".got") || strings.EqualFold(name, ".git") {
 		return fmt.Errorf("path segment %q is a reserved VCS directory", name)
 	}
 	if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {
@@ -326,4 +326,93 @@ func removeWorktreeFileSafe(rootDir, relPath string) error {
 		return err
 	}
 	return nil
+}
+
+// removeEmptyParentsSafe removes empty parent directories for relPath strictly
+// inside rootDir using os.OpenRoot so symlinked ancestors cannot be followed.
+func removeEmptyParentsSafe(rootDir, relPath string) {
+	clean, err := validateRepoPath(relPath)
+	if err != nil {
+		return
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+
+	dir := path.Dir(clean)
+	for dir != "." && dir != "" && dir != "/" {
+		osRel := filepath.FromSlash(dir)
+		info, err := root.Lstat(osRel)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			break
+		}
+		if err := root.Remove(osRel); err != nil {
+			break
+		}
+		dir = path.Dir(dir)
+	}
+}
+
+// ReadWorktreeFileSafe reads a regular file strictly inside rootDir using
+// os.OpenRoot. Symlinks, directories, FIFOs, and special files are rejected,
+// and maxBytes (when > 0) caps the read size.
+func ReadWorktreeFileSafe(rootDir, relPath string, maxBytes int64) ([]byte, error) {
+	clean, err := validateRepoPath(relPath)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, fmt.Errorf("open worktree root: %w", err)
+	}
+	defer root.Close()
+
+	osRel := filepath.FromSlash(clean)
+	info, err := root.Lstat(osRel)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("path %q is not a regular file", relPath)
+	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		return nil, fmt.Errorf("file %q exceeds size limit (%d > %d)", relPath, info.Size(), maxBytes)
+	}
+	return root.ReadFile(osRel)
+}
+
+// WriteWorktreeFileSafe is the exported wrapper for root-confined regular-file
+// writes inside rootDir (used by CLI/MCP tools).
+func WriteWorktreeFileSafe(rootDir, relPath string, data []byte, perm os.FileMode) error {
+	return writeWorktreeFileSafe(rootDir, relPath, data, perm)
+}
+
+// validateLFSObjectID checks that an LFS OID is strictly a 64-character lowercase hex SHA-256 digest.
+func validateLFSObjectID(oid string) error {
+	if len(oid) != 64 {
+		return fmt.Errorf("invalid LFS OID %q: expected 64 hex chars", oid)
+	}
+	for i := 0; i < len(oid); i++ {
+		c := oid[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return fmt.Errorf("invalid LFS OID %q: non-hex character", oid)
+		}
+	}
+	return nil
+}
+
+func normalizeRefName(name string) (string, error) {
+	if name == "HEAD" {
+		return "HEAD", nil
+	}
+	full := name
+	if !strings.HasPrefix(full, "refs/") {
+		full = "refs/heads/" + name
+	}
+	if err := ValidateRefName(full); err != nil {
+		return "", err
+	}
+	return full, nil
 }

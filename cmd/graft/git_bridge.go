@@ -59,9 +59,24 @@ func cloneFromGitRemote(cmd *cobra.Command, remoteURL, absDest, remoteName, bran
 }
 
 func bootstrapGotFromGit(ctx context.Context, dest, remoteName, remoteURL string, out io.Writer) error {
-	r, err := repo.Open(dest)
+	absDest, err := filepath.Abs(dest)
 	if err != nil {
-		r, err = repo.Init(dest)
+		return err
+	}
+	var r *repo.Repo
+	// Never walk upward into an enclosing parent Graft repository: only open
+	// if dest itself already contains a .graft entry, otherwise initialize at dest.
+	if _, statErr := os.Lstat(filepath.Join(absDest, ".graft")); statErr == nil {
+		r, err = repo.Open(absDest)
+		if err != nil {
+			return err
+		}
+		absRoot, rootErr := filepath.Abs(r.RootDir)
+		if rootErr != nil || filepath.Clean(absRoot) != filepath.Clean(absDest) {
+			return fmt.Errorf("bootstrap graft: opened repo root %q does not match clone destination %q", r.RootDir, absDest)
+		}
+	} else {
+		r, err = repo.Init(absDest)
 		if err != nil {
 			return err
 		}

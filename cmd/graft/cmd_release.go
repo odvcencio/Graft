@@ -438,6 +438,9 @@ func cutReleaseManifestTextField(s string) (field, rest string, ok bool) {
 }
 
 func validateReleaseManifestFiles(files []JSONReleaseManifestFile) error {
+	if len(files) == 0 {
+		return fmt.Errorf("manifest contains no files")
+	}
 	seen := make(map[string]struct{}, len(files))
 	for i, file := range files {
 		if strings.TrimSpace(file.Path) == "" {
@@ -485,7 +488,7 @@ func verifyReleaseManifestFiles(manifestPath, format, baseDir string, files []JS
 		}
 		report.Results = append(report.Results, result)
 	}
-	report.OK = report.Checked == report.Matched && report.Missing == 0 && report.Mismatched == 0 && report.Errors == 0
+	report.OK = report.Checked > 0 && report.Checked == report.Matched && report.Missing == 0 && report.Mismatched == 0 && report.Errors == 0
 	return report
 }
 
@@ -969,8 +972,16 @@ func loadReleaseSignatures(path string) (JSONReleaseSignOutput, error) {
 	if signatures.SchemaVersion != 0 && signatures.SchemaVersion != JSONSchemaVersion {
 		return JSONReleaseSignOutput{}, fmt.Errorf("parse release signature %q: unsupported schemaVersion %d", path, signatures.SchemaVersion)
 	}
-	if strings.TrimSpace(signatures.SignatureFormat) != "" && signatures.SignatureFormat != "sshsig-v1" {
+	sigFmt := strings.TrimSpace(signatures.SignatureFormat)
+	if sigFmt != "" && sigFmt != "sshsig-v1" && sigFmt != "pqcsig-v1" {
 		return JSONReleaseSignOutput{}, fmt.Errorf("parse release signature %q: unsupported signatureFormat %q", path, signatures.SignatureFormat)
+	}
+	if sigFmt != "" {
+		for _, file := range signatures.Files {
+			if !strings.HasPrefix(file.Signature, sigFmt+":") {
+				return JSONReleaseSignOutput{}, fmt.Errorf("parse release signature %q: file %q signature does not match declared format %q", path, file.Path, sigFmt)
+			}
+		}
 	}
 	if strings.TrimSpace(signatures.PayloadFormat) != "" && signatures.PayloadFormat != "graft-release-artifact-v1" {
 		return JSONReleaseSignOutput{}, fmt.Errorf("parse release signature %q: unsupported payloadFormat %q", path, signatures.PayloadFormat)
@@ -1034,7 +1045,7 @@ func verifyReleaseSignatures(signaturePath, baseDir string, files []JSONReleaseS
 		}
 		report.Results = append(report.Results, result)
 	}
-	report.OK = report.Checked == report.Valid && report.Missing == 0 && report.Mismatched == 0 && report.Invalid == 0 && report.Errors == 0
+	report.OK = report.Checked > 0 && report.Checked == report.Valid && report.Missing == 0 && report.Mismatched == 0 && report.Invalid == 0 && report.Errors == 0
 	return report
 }
 

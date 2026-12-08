@@ -54,6 +54,10 @@ func (r *Repo) ModuleSync() error {
 //  5. Create a .graft symlink pointing to the module metadata directory.
 //  6. Write a HEAD file inside the metadata directory with the commit hash.
 func (r *Repo) syncModule(entry ModuleEntry, lockEntry ModuleLockEntry) error {
+	if err := validateModuleEntry(&entry); err != nil {
+		return fmt.Errorf("invalid module entry: %w", err)
+	}
+
 	commit, err := r.Store.ReadCommit(lockEntry.Commit)
 	if err != nil {
 		return fmt.Errorf("read commit %s: %w", lockEntry.Commit, err)
@@ -64,47 +68,62 @@ func (r *Repo) syncModule(entry ModuleEntry, lockEntry ModuleLockEntry) error {
 		return fmt.Errorf("flatten tree: %w", err)
 	}
 
-	moduleDir := filepath.Join(r.RootDir, filepath.FromSlash(entry.Path))
-
-	// Clean previous checkout, preserving .graft symlink.
-	if err := cleanModuleDir(moduleDir); err != nil {
-		return fmt.Errorf("clean module dir: %w", err)
+	// Confine module target path strictly within the repository working tree.
+	moduleDir, err := r.safeWorktreePath(entry.Path)
+	if err != nil {
+		return fmt.Errorf("unsafe module path %q: %w", entry.Path, err)
+	}
+	if err := ensureSafeParentDir(r.RootDir, moduleDir); err != nil {
+		return fmt.Errorf("unsafe module parent %q: %w", entry.Path, err)
+	}
+	metaDir := r.ModuleMetadataDir(entry.Name)
+	absMetaDir, err := filepath.Abs(metaDir)
+	if err != nil {
+		return fmt.Errorf("resolve metadata dir: %w", err)
 	}
 
-	// Ensure the module directory exists.
-	if err := os.MkdirAll(moduleDir, 0o755); err != nil {
-		return fmt.Errorf("mkdir module dir: %w", err)
-	}
-
-	// Write all files from the tree.
-	for _, f := range files {
-		absPath := filepath.Join(moduleDir, filepath.FromSlash(f.Path))
-
-		dir := filepath.Dir(absPath)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("mkdir %q: %w", dir, err)
+	if info, statErr := os.Lstat(moduleDir); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("module path %q exists and is not a regular directory", entry.Path)
 		}
+		if err := verifyAndCleanModuleDir(moduleDir, absMetaDir); err != nil {
+			return fmt.Errorf("clean module dir: %w", err)
+		}
+	} else if !os.IsNotExist(statErr) {
+		return fmt.Errorf("stat module dir: %w", statErr)
+	} else {
+		root, err := os.OpenRoot(r.RootDir)
+		if err != nil {
+			return fmt.Errorf("open repo root: %w", err)
+		}
+		mkErr := root.MkdirAll(filepath.FromSlash(entry.Path), 0o755)
+		root.Close()
+		if mkErr != nil {
+			return fmt.Errorf("mkdir module dir: %w", mkErr)
+		}
+	}
 
+	// Write all files from the tree using root-confined safe writes.
+	for _, f := range files {
 		blob, err := r.Store.ReadBlob(f.BlobHash)
 		if err != nil {
 			return fmt.Errorf("read blob for %q: %w", f.Path, err)
 		}
 
-		if err := os.WriteFile(absPath, blob.Data, filePermFromMode(f.Mode)); err != nil {
+		if err := writeWorktreeFileSafe(moduleDir, f.Path, blob.Data, filePermFromMode(f.Mode)); err != nil {
 			return fmt.Errorf("write %q: %w", f.Path, err)
 		}
 	}
 
 	// Create .graft symlink pointing to module metadata dir.
-	metaDir := r.ModuleMetadataDir(entry.Name)
 	if err := os.MkdirAll(metaDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir metadata dir: %w", err)
 	}
 
 	symlinkPath := filepath.Join(moduleDir, ".graft")
-	// Remove any existing symlink (cleanModuleDir preserves it, but we
+	// Remove any existing symlink (verifyAndCleanModuleDir preserves it, but we
 	// recreate to ensure correctness).
-	os.Remove(symlinkPath)
+	_ = os.Remove(symlinkPath)
 
 	// Compute a relative path from the module directory to the metadata dir.
 	relPath, err := filepath.Rel(moduleDir, metaDir)
@@ -124,8 +143,8 @@ func (r *Repo) syncModule(entry ModuleEntry, lockEntry ModuleLockEntry) error {
 	return nil
 }
 
-// cleanModuleDir removes all contents of dir except the .graft symlink.
-// If the directory does not exist, cleanModuleDir returns nil.
+// cleanModuleDir removes all contents of dir except the .graft symlink using
+// root-confined operations. If the directory does not exist, it returns nil.
 func cleanModuleDir(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -134,14 +153,63 @@ func cleanModuleDir(dir string) error {
 		}
 		return err
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, e := range entries {
+		if e.Name() == ".graft" {
+			continue
+		}
+		if err := root.RemoveAll(e.Name()); err != nil {
+			return fmt.Errorf("remove %q: %w", e.Name(), err)
+		}
+	}
+	return nil
+}
+
+// verifyAndCleanModuleDir removes all contents of dir except the .graft symlink.
+// If dir is non-empty, it requires reciprocal ownership via a .graft symlink
+// pointing to expectedMetaDir so module sync cannot wipe unrelated directories.
+func verifyAndCleanModuleDir(dir, expectedMetaDir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+
+	markerPath := filepath.Join(dir, ".graft")
+	target, err := os.Readlink(markerPath)
+	if err != nil {
+		return fmt.Errorf("refusing to clean non-empty directory %q without .graft module marker", dir)
+	}
+	resolvedTarget := target
+	if !filepath.IsAbs(resolvedTarget) {
+		resolvedTarget = filepath.Join(dir, resolvedTarget)
+	}
+	absTarget, err := filepath.Abs(resolvedTarget)
+	if err != nil || filepath.Clean(absTarget) != filepath.Clean(expectedMetaDir) {
+		return fmt.Errorf("refusing to clean %q: .graft marker %q does not match expected metadata %q", dir, absTarget, expectedMetaDir)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 
 	for _, e := range entries {
 		if e.Name() == ".graft" {
 			continue
 		}
-		p := filepath.Join(dir, e.Name())
-		if err := os.RemoveAll(p); err != nil {
-			return fmt.Errorf("remove %q: %w", p, err)
+		if err := root.RemoveAll(e.Name()); err != nil {
+			return fmt.Errorf("remove %q: %w", e.Name(), err)
 		}
 	}
 	return nil

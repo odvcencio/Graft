@@ -183,17 +183,13 @@ func (r *Repo) resetToCommit(target object.Hash, mode ResetMode) (err error) {
 
 	// 6. For hard: restore working tree to match target tree.
 
-	// 6a. Remove files not in target tree.
+	// 6a. Remove files not in target tree using root-confined removal.
 	for path := range currentFiles {
 		if _, inTarget := targetMap[path]; !inTarget {
-			absPath, err := r.safeWorktreePath(path)
-			if err != nil {
-				return fmt.Errorf("reset --hard: unsafe path %q: %w", path, err)
-			}
-			if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
+			if err := removeWorktreeFileSafe(r.RootDir, path); err != nil {
 				return fmt.Errorf("reset --hard: remove %q: %w", path, err)
 			}
-			r.removeEmptyParents(filepath.Dir(absPath))
+			removeEmptyParentsSafe(r.RootDir, path)
 		}
 	}
 

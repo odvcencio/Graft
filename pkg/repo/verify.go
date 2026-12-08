@@ -2,6 +2,7 @@ package repo
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"fmt"
 	"os"
@@ -158,6 +159,12 @@ func (r *Repo) verifyTagSignature(name string, signers map[string][]byte, requir
 		return result, nil
 	}
 
+	// Authenticate signed tag headers before trusting outer TargetHash or ref name.
+	if err := validateSignedTagHeaders(object.TagSigningPayload(tag.Data), name, tag.TargetHash, r.Store); err != nil {
+		result.Error = err.Error()
+		return result, nil
+	}
+
 	if pqc.IsPQCSignature(signature) {
 		result.Algorithm = pqc.HybridAlgorithm
 		payload := object.TagSigningPayload(tag.Data)
@@ -233,8 +240,15 @@ func (r *Repo) verifyTagSignature(name string, signers map[string][]byte, requir
 // (BFS, newest-first). If limit > 0, at most limit commits are returned;
 // limit <= 0 walks the full reachable DAG.
 func (r *Repo) WalkReachableCommits(head object.Hash, limit int) ([]object.Hash, error) {
+	hashes, _, err := r.WalkReachableCommitsDetailed(head, limit)
+	return hashes, err
+}
+
+// WalkReachableCommitsDetailed walks commits reachable from head across all
+// parents and also reports whether a shallow boundary truncated full ancestry.
+func (r *Repo) WalkReachableCommitsDetailed(head object.Hash, limit int) ([]object.Hash, bool, error) {
 	if head == "" {
-		return nil, nil
+		return nil, false, nil
 	}
 	shallowSet := make(map[object.Hash]bool)
 	if data, err := os.ReadFile(filepath.Join(r.GraftDir, "shallow")); err == nil {
@@ -249,6 +263,7 @@ func (r *Repo) WalkReachableCommits(head object.Hash, limit int) ([]object.Hash,
 	queue := []object.Hash{head}
 	visited[head] = true
 	var hashes []object.Hash
+	shallowTruncated := false
 
 	for len(queue) > 0 {
 		if limit > 0 && len(hashes) >= limit {
@@ -259,10 +274,13 @@ func (r *Repo) WalkReachableCommits(head object.Hash, limit int) ([]object.Hash,
 
 		commit, err := r.Store.ReadCommit(current)
 		if err != nil {
-			return nil, fmt.Errorf("read commit %s: %w", current, err)
+			return nil, false, fmt.Errorf("read commit %s: %w", current, err)
 		}
 		hashes = append(hashes, current)
 		if shallowSet[current] {
+			if len(commit.Parents) > 0 {
+				shallowTruncated = true
+			}
 			continue
 		}
 		for _, parent := range commit.Parents {
@@ -273,7 +291,7 @@ func (r *Repo) WalkReachableCommits(head object.Hash, limit int) ([]object.Hash,
 			queue = append(queue, parent)
 		}
 	}
-	return hashes, nil
+	return hashes, shallowTruncated, nil
 }
 
 // VerifyBranchSignatures walks the current branch history across all parents
@@ -334,6 +352,12 @@ func LoadAllowedSigners(path string) (map[string][]byte, error) {
 		}
 
 		email := fields[0]
+		// Reject unparsed OpenSSH allowed_signers option tokens (such as
+		// namespaces=..., valid-before=..., valid-after=..., cert-authority)
+		// instead of silently discarding constraints during key matching.
+		if !isSupportedAllowedSignerKeyType(fields[1]) {
+			return nil, fmt.Errorf("load allowed signers: line %d: unsupported option or key type %q", lineNum, fields[1])
+		}
 		// The authorized_keys format is: <key-type> <key-data>
 		// Preserve multiple keys per principal (newline-separated) so overlapping
 		// key rotation works without newer lines clobbering older keys.
@@ -477,4 +501,83 @@ func signatureAllowed(pubKeyData []byte, signers map[string][]byte) (bool, strin
 		}
 	}
 	return false, ""
+}
+
+// validateSignedTagHeaders parses the signed header section of an annotated tag
+// payload, rejects duplicate or inconsistent fields, and requires the signed
+// object hash, tag name, and object type to match the verified target and ref.
+func validateSignedTagHeaders(payload []byte, expectedTagName string, expectedTarget object.Hash, store *object.Store) error {
+	headerBytes := payload
+	if idx := bytes.Index(payload, []byte("\n\n")); idx >= 0 {
+		headerBytes = payload[:idx]
+	}
+	var (
+		signedObject string
+		signedType   string
+		signedTag    string
+	)
+	for _, line := range strings.Split(string(headerBytes), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		key, val, ok := strings.Cut(line, " ")
+		if !ok {
+			return fmt.Errorf("malformed signed tag header line %q", line)
+		}
+		val = strings.TrimSpace(val)
+		switch key {
+		case "object":
+			if signedObject != "" {
+				return fmt.Errorf("duplicate signed tag 'object' header")
+			}
+			signedObject = val
+		case "type":
+			if signedType != "" {
+				return fmt.Errorf("duplicate signed tag 'type' header")
+			}
+			signedType = val
+		case "tag":
+			if signedTag != "" {
+				return fmt.Errorf("duplicate signed tag 'tag' header")
+			}
+			signedTag = val
+		}
+	}
+	if signedObject == "" {
+		return fmt.Errorf("signed tag payload missing 'object' header")
+	}
+	if object.Hash(signedObject) != expectedTarget {
+		return fmt.Errorf("signed tag target %s does not match tag object target %s", signedObject, expectedTarget)
+	}
+	if signedTag == "" {
+		return fmt.Errorf("signed tag payload missing 'tag' header")
+	}
+	if expectedTagName != "" && signedTag != expectedTagName {
+		return fmt.Errorf("signed tag name %q does not match requested tag %q", signedTag, expectedTagName)
+	}
+	if signedType != "" && store != nil {
+		if actualType, _, err := store.Read(expectedTarget); err == nil && string(actualType) != signedType {
+			return fmt.Errorf("signed tag type %q does not match target object type %q", signedType, actualType)
+		}
+	}
+	return nil
+}
+
+func isSupportedAllowedSignerKeyType(token string) bool {
+	if pqc.IsAuthorizedPQCKey([]byte(token + " x")) {
+		return true
+	}
+	switch {
+	case token == "ssh-ed25519",
+		token == "ssh-rsa",
+		token == "ssh-dss",
+		strings.HasPrefix(token, "ecdsa-sha2-"),
+		strings.HasPrefix(token, "sk-ssh-ed25519@"),
+		strings.HasPrefix(token, "sk-ecdsa-sha2-"),
+		strings.HasPrefix(token, "pqc-"),
+		strings.HasPrefix(token, "ml-dsa-"):
+		return true
+	default:
+		return false
+	}
 }

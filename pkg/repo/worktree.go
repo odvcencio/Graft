@@ -302,24 +302,44 @@ func (r *Repo) WorktreeRemove(name string) error {
 }
 
 func (r *Repo) worktreeRemove(name string) (err error) {
+	if err := validateRepoPathElement(name); err != nil {
+		return fmt.Errorf("worktree remove: invalid worktree name %q: %w", name, err)
+	}
 	mainGraftDir := r.GraftDir
 	if r.IsLinkedWorktree() {
 		mainGraftDir = r.CommonDir
 	}
 
-	wtMetaDir := filepath.Join(mainGraftDir, "worktrees", name)
-	if _, err := os.Stat(wtMetaDir); err != nil {
+	worktreesDir := filepath.Join(mainGraftDir, "worktrees")
+	wtRoot, err := os.OpenRoot(worktreesDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("worktree remove: worktree %q not found", name)
+		}
+		return fmt.Errorf("worktree remove: open worktrees root: %w", err)
+	}
+	defer wtRoot.Close()
+
+	wtMetaDir := filepath.Join(worktreesDir, name)
+	metaInfo, err := wtRoot.Lstat(name)
+	if err != nil {
 		if os.IsNotExist(err) {
 			return fmt.Errorf("worktree remove: worktree %q not found", name)
 		}
 		return fmt.Errorf("worktree remove: stat metadata: %w", err)
 	}
+	if metaInfo.Mode()&os.ModeSymlink != 0 || !metaInfo.IsDir() {
+		return fmt.Errorf("worktree remove: metadata %q is not a regular directory", name)
+	}
 
-	// Read the worktree path.
-	var wtPath string
-	pathData, err := os.ReadFile(filepath.Join(wtMetaDir, "path"))
-	if err == nil {
-		wtPath = strings.TrimSpace(string(pathData))
+	// Read the worktree path; fail closed if unreadable so we never delete unverified paths.
+	pathData, err := wtRoot.ReadFile(filepath.Join(name, "path"))
+	if err != nil {
+		return fmt.Errorf("worktree remove: read worktree path metadata for %q: %w", name, err)
+	}
+	wtPath := strings.TrimSpace(string(pathData))
+	if wtPath == "" {
+		return fmt.Errorf("worktree remove: empty worktree path metadata for %q", name)
 	}
 
 	touchedPaths := []string{filepath.ToSlash(filepath.Join(".graft", "worktrees", name))}
@@ -367,8 +387,8 @@ func (r *Repo) worktreeRemove(name string) (err error) {
 		}
 	}
 
-	// Remove the metadata directory.
-	if err := os.RemoveAll(wtMetaDir); err != nil {
+	// Remove the metadata directory relative to the opened worktrees root.
+	if err := wtRoot.RemoveAll(name); err != nil {
 		return fmt.Errorf("worktree remove: remove metadata %q: %w", wtMetaDir, err)
 	}
 

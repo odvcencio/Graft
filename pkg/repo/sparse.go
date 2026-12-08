@@ -148,44 +148,61 @@ func (r *Repo) applySparseCheckout() error {
 
 	sparseEnabled := r.IsSparseEnabled()
 
-	for _, f := range targetFiles {
-		absPath := filepath.Join(r.RootDir, filepath.FromSlash(f.Path))
+	// Preflight: refuse to overwrite or delete dirty tracked files during sparse-checkout apply.
+	if statusEntries, stErr := r.Status(); stErr == nil {
+		for _, se := range statusEntries {
+			if se.WorkStatus == StatusModified || se.IndexStatus == StatusModified || se.IndexStatus == StatusNew || se.IndexStatus == StatusDeleted {
+				return fmt.Errorf("sparse-checkout apply: local changes in %q would be overwritten; commit or stash first", se.Path)
+			}
+		}
+	}
 
+	for _, f := range targetFiles {
 		if sparseEnabled && !r.matchesSparsePatterns(f.Path) {
-			// File should not be materialized — remove it if it exists.
-			if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
+			// File should not be materialized — remove it safely if it exists.
+			if err := removeWorktreeFileSafe(r.RootDir, f.Path); err != nil {
 				return fmt.Errorf("sparse-checkout apply: remove %q: %w", f.Path, err)
 			}
-			r.removeEmptyParents(filepath.Dir(absPath))
+			removeEmptyParentsSafe(r.RootDir, f.Path)
 			continue
 		}
 
-		// File should be materialized — write it if missing or stale.
-		dir := filepath.Dir(absPath)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("sparse-checkout apply: mkdir %q: %w", dir, err)
-		}
-
+		// File should be materialized — write it safely.
 		blob, err := r.Store.ReadBlob(f.BlobHash)
 		if err != nil {
 			return fmt.Errorf("sparse-checkout apply: read blob for %q: %w", f.Path, err)
 		}
 
-		if err := os.WriteFile(absPath, blob.Data, filePermFromMode(f.Mode)); err != nil {
+		if err := writeWorktreeFileSafe(r.RootDir, f.Path, blob.Data, filePermFromMode(f.Mode)); err != nil {
 			return fmt.Errorf("sparse-checkout apply: write %q: %w", f.Path, err)
 		}
 	}
 
-	// Rebuild staging to match what is on disk.
+	// Rebuild staging preserving the complete logical tree so excluded files
+	// are NEVER silently deleted on the next commit.
 	stg := &Staging{Entries: make(map[string]*StagingEntry, len(targetFiles))}
 	for _, f := range targetFiles {
-		absPath := filepath.Join(r.RootDir, filepath.FromSlash(f.Path))
+		if isSidecarPath(f.Path) {
+			continue
+		}
+		if sparseEnabled && !r.matchesSparsePatterns(f.Path) {
+			stg.Entries[f.Path] = &StagingEntry{
+				Path:           f.Path,
+				BlobHash:       f.BlobHash,
+				EntityListHash: f.EntityListHash,
+				Mode:           normalizeFileMode(f.Mode),
+				SkipWorktree:   true,
+				ModTime:        0,
+				Size:           -1,
+			}
+			continue
+		}
+		absPath, err := r.safeWorktreePath(f.Path)
+		if err != nil {
+			return fmt.Errorf("sparse-checkout apply: unsafe path %q: %w", f.Path, err)
+		}
 		info, err := os.Stat(absPath)
 		if err != nil {
-			if os.IsNotExist(err) {
-				// File is excluded by sparse — skip staging entry.
-				continue
-			}
 			return fmt.Errorf("sparse-checkout apply: stat %q: %w", f.Path, err)
 		}
 

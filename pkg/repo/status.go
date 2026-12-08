@@ -188,9 +188,12 @@ func (r *Repo) Status() ([]StatusEntry, error) {
 		result[path] = entry
 	}
 
-	// For each staged entry not on disk → deleted from working tree.
+	// For each staged entry not on disk → deleted from working tree (unless skip-worktree/sparse-excluded).
 	for path, se := range stg.Entries {
 		if _, onDisk := workFiles[path]; !onDisk {
+			if se.SkipWorktree || (sparseEnabled && !r.matchesSparsePatterns(path)) {
+				continue
+			}
 			if _, renamed := workRenamedOldToNew[path]; renamed {
 				continue
 			}
@@ -215,6 +218,9 @@ func (r *Repo) Status() ([]StatusEntry, error) {
 	indexRenamedNewToOld, indexRenamedOldToNew := detectIndexRenames(stg, headEntries)
 
 	for path, se := range stg.Entries {
+		if se.SkipWorktree || (sparseEnabled && !r.matchesSparsePatterns(path)) {
+			continue
+		}
 		entry, exists := result[path]
 		if !exists {
 			entry = &StatusEntry{Path: path}

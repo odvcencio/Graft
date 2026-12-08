@@ -434,13 +434,20 @@ func (r *Repo) MergeAbort() error {
 	}
 	origHead := object.Hash(strings.TrimSpace(string(origHeadData)))
 
-	// Restore HEAD to orig-head by checking out the original commit's tree.
+	// Restore ONLY merge-touched paths from ORIG_HEAD so unrelated unstaged edits survive abort.
 	origCommit, err := r.Store.ReadCommit(origHead)
 	if err != nil {
 		return fmt.Errorf("merge abort: read orig commit: %w", err)
 	}
-	if err := r.checkoutTree(origCommit); err != nil {
-		return fmt.Errorf("merge abort: checkout: %w", err)
+	var mergeCommit *object.CommitObj
+	if mergeHeadData, mhErr := os.ReadFile(filepath.Join(r.GraftDir, "MERGE_HEAD")); mhErr == nil {
+		mh := object.Hash(strings.TrimSpace(string(mergeHeadData)))
+		if mh != "" {
+			mergeCommit, _ = r.Store.ReadCommit(mh)
+		}
+	}
+	if err := r.restoreMergeTouchedPaths(origCommit, mergeCommit); err != nil {
+		return fmt.Errorf("merge abort: restore: %w", err)
 	}
 
 	// Restore branch ref to original HEAD.
@@ -464,6 +471,173 @@ func (r *Repo) MergeAbort() error {
 	r.invalidateStatusCache()
 
 	return nil
+}
+
+// checkoutTreeDelta applies ONLY the path differences between fromCommit and
+// toCommit to the working tree and staging index, preserving unrelated unstaged edits.
+func (r *Repo) checkoutTreeDelta(fromCommit, toCommit *object.CommitObj) error {
+	fromFiles, err := r.FlattenTree(fromCommit.TreeHash)
+	if err != nil {
+		return fmt.Errorf("flatten source tree: %w", err)
+	}
+	toFiles, err := r.FlattenTree(toCommit.TreeHash)
+	if err != nil {
+		return fmt.Errorf("flatten target tree: %w", err)
+	}
+	fromMap := indexByPath(fromFiles)
+	toMap := indexByPath(toFiles)
+
+	stg, err := r.ReadStaging()
+	if err != nil {
+		return fmt.Errorf("read staging: %w", err)
+	}
+
+	// Remove files deleted in target tree.
+	for p := range fromMap {
+		if isSidecarPath(p) {
+			continue
+		}
+		if _, inTo := toMap[p]; !inTo {
+			if err := removeWorktreeFileSafe(r.RootDir, p); err != nil {
+				return fmt.Errorf("remove %q: %w", p, err)
+			}
+			removeEmptyParentsSafe(r.RootDir, p)
+			delete(stg.Entries, p)
+		}
+	}
+
+	// Write only files added or changed (blob or mode) in target tree.
+	sparseEnabled := r.IsSparseEnabled()
+	for _, f := range toFiles {
+		if isSidecarPath(f.Path) {
+			continue
+		}
+		if prev, existed := fromMap[f.Path]; existed &&
+			prev.BlobHash == f.BlobHash &&
+			normalizeFileMode(prev.Mode) == normalizeFileMode(f.Mode) {
+			continue
+		}
+		if sparseEnabled && !r.matchesSparsePatterns(f.Path) {
+			stg.Entries[f.Path] = &StagingEntry{
+				Path:           f.Path,
+				BlobHash:       f.BlobHash,
+				EntityListHash: f.EntityListHash,
+				Mode:           normalizeFileMode(f.Mode),
+				SkipWorktree:   true,
+				ModTime:        0,
+				Size:           -1,
+			}
+			continue
+		}
+		blob, err := r.Store.ReadBlob(f.BlobHash)
+		if err != nil {
+			return fmt.Errorf("read blob for %q: %w", f.Path, err)
+		}
+		if err := writeWorktreeFileSafe(r.RootDir, f.Path, blob.Data, filePermFromMode(f.Mode)); err != nil {
+			return fmt.Errorf("write %q: %w", f.Path, err)
+		}
+		absPath, err := r.safeWorktreePath(f.Path)
+		if err != nil {
+			return err
+		}
+		info, err := os.Stat(absPath)
+		if err != nil {
+			return fmt.Errorf("stat %q: %w", f.Path, err)
+		}
+		entry := &StagingEntry{
+			Path:           f.Path,
+			BlobHash:       f.BlobHash,
+			EntityListHash: f.EntityListHash,
+		}
+		setStagingEntryStat(entry, info, normalizeFileMode(f.Mode))
+		stg.Entries[f.Path] = entry
+	}
+
+	return r.WriteStaging(stg)
+}
+
+// restoreMergeTouchedPaths restores only paths touched by an in-progress merge
+// back to origCommit, leaving unrelated unstaged worktree edits intact.
+func (r *Repo) restoreMergeTouchedPaths(origCommit, mergeCommit *object.CommitObj) error {
+	origFiles, err := r.FlattenTree(origCommit.TreeHash)
+	if err != nil {
+		return fmt.Errorf("flatten orig tree: %w", err)
+	}
+	origMap := indexByPath(origFiles)
+	stg, err := r.ReadStaging()
+	if err != nil {
+		return fmt.Errorf("read staging: %w", err)
+	}
+
+	touched := make(map[string]struct{})
+	if mergeCommit != nil {
+		if mergeFiles, mErr := r.FlattenTree(mergeCommit.TreeHash); mErr == nil {
+			mergeMap := indexByPath(mergeFiles)
+			for p, mf := range mergeMap {
+				of, inOrig := origMap[p]
+				if !inOrig || of.BlobHash != mf.BlobHash || normalizeFileMode(of.Mode) != normalizeFileMode(mf.Mode) {
+					touched[p] = struct{}{}
+				}
+			}
+			for p := range origMap {
+				if _, inMerge := mergeMap[p]; !inMerge {
+					touched[p] = struct{}{}
+				}
+			}
+		}
+	}
+	for p, se := range stg.Entries {
+		of, inOrig := origMap[p]
+		if se.Conflict || !inOrig || se.BlobHash != of.BlobHash || normalizeFileMode(se.Mode) != normalizeFileMode(of.Mode) {
+			touched[p] = struct{}{}
+		}
+	}
+	for p := range origMap {
+		if isSidecarPath(p) {
+			continue
+		}
+		if _, inStg := stg.Entries[p]; !inStg {
+			touched[p] = struct{}{}
+		}
+	}
+
+	for p := range touched {
+		if isSidecarPath(p) {
+			continue
+		}
+		of, inOrig := origMap[p]
+		if !inOrig {
+			if err := removeWorktreeFileSafe(r.RootDir, p); err != nil {
+				return fmt.Errorf("remove %q: %w", p, err)
+			}
+			removeEmptyParentsSafe(r.RootDir, p)
+			delete(stg.Entries, p)
+			continue
+		}
+		blob, err := r.Store.ReadBlob(of.BlobHash)
+		if err != nil {
+			return fmt.Errorf("read blob for %q: %w", p, err)
+		}
+		if err := writeWorktreeFileSafe(r.RootDir, p, blob.Data, filePermFromMode(of.Mode)); err != nil {
+			return fmt.Errorf("write %q: %w", p, err)
+		}
+		absPath, err := r.safeWorktreePath(p)
+		if err != nil {
+			return err
+		}
+		info, err := os.Stat(absPath)
+		if err != nil {
+			return fmt.Errorf("stat %q: %w", p, err)
+		}
+		entry := &StagingEntry{
+			Path:           of.Path,
+			BlobHash:       of.BlobHash,
+			EntityListHash: of.EntityListHash,
+		}
+		setStagingEntryStat(entry, info, normalizeFileMode(of.Mode))
+		stg.Entries[p] = entry
+	}
+	return r.WriteStaging(stg)
 }
 
 // mergeReportInput holds the resolved inputs needed to build a merge report.
@@ -877,6 +1051,10 @@ func (r *Repo) mergeFastForward(branchName string, headHash, branchHash object.H
 		}
 	}()
 
+	headCommit, err := r.Store.ReadCommit(headHash)
+	if err != nil {
+		return nil, fmt.Errorf("merge: read HEAD commit: %w", err)
+	}
 	branchCommit, err := r.Store.ReadCommit(branchHash)
 	if err != nil {
 		return nil, fmt.Errorf("merge: read branch commit: %w", err)
@@ -905,8 +1083,9 @@ func (r *Repo) mergeFastForward(branchName string, headHash, branchHash object.H
 		return nil, fmt.Errorf("merge: fast-forward prepare transaction: %w", err)
 	}
 
-	// Check out the target tree.
-	if err := r.checkoutTree(branchCommit); err != nil {
+	// Check out ONLY the delta between headCommit and branchCommit so unrelated
+	// unstaged edits in the working tree are preserved untouched.
+	if err := r.checkoutTreeDelta(headCommit, branchCommit); err != nil {
 		return nil, fmt.Errorf("merge: fast-forward checkout: %w", err)
 	}
 
@@ -1008,7 +1187,7 @@ func (r *Repo) commitMerge(message, author string, parent1, parent2 object.Hash)
 	if err != nil {
 		return "", fmt.Errorf("merge commit: %w", err)
 	}
-	if len(stg.Entries) == 0 {
+	if len(stg.Entries) == 0 && parent1 == "" && parent2 == "" {
 		return "", fmt.Errorf("merge commit: nothing staged")
 	}
 

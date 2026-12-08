@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/odvcencio/gotreesitter/grammars"
 	tsgrep "github.com/odvcencio/gotreesitter/grep"
@@ -342,13 +341,8 @@ func mcpToolEntityEdit(args map[string]any) (any, error) {
 		return nil, fmt.Errorf("open repo: %w", err)
 	}
 
-	absPath := filepath.Join(r.RootDir, file)
-	// Prevent path traversal.
-	if !strings.HasPrefix(absPath, r.RootDir+string(filepath.Separator)) && absPath != r.RootDir {
-		return nil, fmt.Errorf("file path escapes repository root")
-	}
-
-	source, err := os.ReadFile(absPath)
+	relFile := filepath.ToSlash(file)
+	source, err := repo.ReadWorktreeFileSafe(r.RootDir, relFile, 32<<20)
 	if err != nil {
 		return nil, fmt.Errorf("read file: %w", err)
 	}
@@ -414,8 +408,8 @@ func mcpToolEntityEdit(args map[string]any) (any, error) {
 		newSource = append(newSource, source[target.EndByte:]...)
 	}
 
-	// Write the modified file.
-	if err := os.WriteFile(absPath, newSource, 0o644); err != nil {
+	// Write the modified file strictly inside the repository root.
+	if err := repo.WriteWorktreeFileSafe(r.RootDir, relFile, newSource, 0o644); err != nil {
 		return nil, fmt.Errorf("write file: %w", err)
 	}
 

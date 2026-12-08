@@ -640,17 +640,8 @@ func (r *Repo) replaySingleCommit(commitHash object.Hash) error {
 	}
 
 	if mergeResult.HasConflicts {
-		// Stage the written files for the conflict state.
-		var pathsToStage []string
-		for _, f := range mergeResult.Files {
-			if f.Status != "unchanged" && f.Status != "deleted" {
-				pathsToStage = append(pathsToStage, f.Path)
-			}
-		}
-		if len(pathsToStage) > 0 {
-			if err := r.Add(pathsToStage); err != nil {
-				return fmt.Errorf("stage conflicts: %w", err)
-			}
+		if err := r.stageSequencerConflicts(mergeResult, baseMap, oursMap, theirsMap); err != nil {
+			return fmt.Errorf("stage conflicts: %w", err)
 		}
 		return &ErrRebaseConflict{
 			CommitHash: commitHash,
@@ -696,7 +687,7 @@ func (r *Repo) replaySingleCommit(commitHash object.Hash) error {
 	if err != nil {
 		return fmt.Errorf("read staging: %w", err)
 	}
-	if len(stg.Entries) == 0 {
+	if len(stg.Entries) == 0 && headHash == "" {
 		return fmt.Errorf("nothing staged after cherry-pick of %s", shortHash(commitHash))
 	}
 
@@ -834,28 +825,22 @@ func (r *Repo) checkoutTree(commit *object.CommitObj) error {
 		return fmt.Errorf("flatten tree: %w", err)
 	}
 
-	// Remove all currently tracked files.
+	// Remove all currently tracked files using root-confined removal.
 	currentFiles := r.trackedFiles()
 	for path := range currentFiles {
-		absPath := filepath.Join(r.RootDir, filepath.FromSlash(path))
-		if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
+		if err := removeWorktreeFileSafe(r.RootDir, path); err != nil {
 			return fmt.Errorf("remove %q: %w", path, err)
 		}
-		r.removeEmptyParents(filepath.Dir(absPath))
+		removeEmptyParentsSafe(r.RootDir, path)
 	}
 
-	// Write all files from target tree.
+	// Write all files from target tree using root-confined safe writes.
 	for _, f := range targetFiles {
-		absPath := filepath.Join(r.RootDir, filepath.FromSlash(f.Path))
-		dir := filepath.Dir(absPath)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("mkdir %q: %w", dir, err)
-		}
 		blob, err := r.Store.ReadBlob(f.BlobHash)
 		if err != nil {
 			return fmt.Errorf("read blob for %q: %w", f.Path, err)
 		}
-		if err := os.WriteFile(absPath, blob.Data, filePermFromMode(f.Mode)); err != nil {
+		if err := writeWorktreeFileSafe(r.RootDir, f.Path, blob.Data, filePermFromMode(f.Mode)); err != nil {
 			return fmt.Errorf("write %q: %w", f.Path, err)
 		}
 	}

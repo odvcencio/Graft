@@ -43,7 +43,9 @@ func MyersDiff(a, b []string) []DiffOp {
 		return ops
 	}
 
-	// Myers algorithm.
+	// Myers algorithm with a bounded trace-cell budget so hugely rewritten files
+	// fall back cleanly instead of exhausting memory.
+	const maxMyersTraceCells = 8_000_000
 	max := n + m
 	size := 2*max + 1
 
@@ -54,8 +56,12 @@ func MyersDiff(a, b []string) []DiffOp {
 
 	// trace[d] holds a snapshot of v after processing edit distance d.
 	var trace [][]int
+	traceCells := 0
 
 	for d := 0; d <= max; d++ {
+		if traceCells+size > maxMyersTraceCells {
+			return coarseDiff(a, b)
+		}
 		for k := -d; k <= d; k += 2 {
 			idx := k + max
 			var x int
@@ -87,10 +93,40 @@ func MyersDiff(a, b []string) []DiffOp {
 		snap := make([]int, size)
 		copy(snap, v)
 		trace = append(trace, snap)
+		traceCells += size
 	}
 
 	// Should never reach here for valid inputs.
 	return nil
+}
+
+// coarseDiff preserves common prefix/suffix lines and replaces the changed middle
+// in O(n+m) memory when Myers exceeds maxMyersTraceCells.
+func coarseDiff(a, b []string) []DiffOp {
+	prefix := 0
+	for prefix < len(a) && prefix < len(b) && a[prefix] == b[prefix] {
+		prefix++
+	}
+	aEnd := len(a)
+	bEnd := len(b)
+	for aEnd > prefix && bEnd > prefix && a[aEnd-1] == b[bEnd-1] {
+		aEnd--
+		bEnd--
+	}
+	ops := make([]DiffOp, 0, len(a)+len(b))
+	for i := 0; i < prefix; i++ {
+		ops = append(ops, DiffOp{Type: Equal, Line: a[i]})
+	}
+	for i := prefix; i < aEnd; i++ {
+		ops = append(ops, DiffOp{Type: Delete, Line: a[i]})
+	}
+	for i := prefix; i < bEnd; i++ {
+		ops = append(ops, DiffOp{Type: Insert, Line: b[i]})
+	}
+	for i := aEnd; i < len(a); i++ {
+		ops = append(ops, DiffOp{Type: Equal, Line: a[i]})
+	}
+	return ops
 }
 
 // backtrack reconstructs the edit script from the trace of v snapshots.

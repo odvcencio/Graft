@@ -198,20 +198,45 @@ func (c *Coordinator) DeregisterAgent(id string) error {
 }
 
 // GCStaleAgents removes agents whose heartbeat is older than StaleThreshold.
+// Each stale agent's exact observed ref hash is CAS-deleted before releasing
+// its leases so a concurrent heartbeat renewal prevents accidental eviction.
 func (c *Coordinator) GCStaleAgents() ([]AgentInfo, error) {
-	agents, err := c.ListAgents()
+	refs, err := c.Repo.ListRefs("coord/agents")
 	if err != nil {
 		return nil, err
 	}
 
 	var removed []AgentInfo
 	cutoff := time.Now().UTC().Add(-c.Config.StaleThreshold)
-	for _, a := range agents {
-		if a.HeartbeatAt.Before(cutoff) {
-			if err := c.DeregisterAgent(a.ID); err == nil {
-				removed = append(removed, a)
+	for _, observedHash := range refs {
+		var a AgentInfo
+		if err := c.readJSONBlob(observedHash, &a); err != nil {
+			continue
+		}
+		if !a.HeartbeatAt.Before(cutoff) {
+			continue
+		}
+		// Atomically claim eviction of the exact observed stale state first.
+		ref := refPath("agents", a.ID)
+		if err := c.Repo.DeleteRefCAS(ref, observedHash); err != nil {
+			continue // renewed concurrently or already removed
+		}
+		// Release claims and watches still owned by the evicted agent.
+		if claims, err := c.ListClaims(); err == nil {
+			for _, cl := range claims {
+				if cl.Agent == a.ID {
+					_ = c.ReleaseClaimIfOwned(cl.EntityKeyHash, a.ID)
+				}
 			}
 		}
+		if watches, err := c.ListWatches(); err == nil {
+			for _, w := range watches {
+				if w.Agent == a.ID {
+					_ = c.ReleaseWatch(w.EntityKeyHash, a.ID)
+				}
+			}
+		}
+		removed = append(removed, a)
 	}
 	return removed, nil
 }

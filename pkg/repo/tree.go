@@ -55,16 +55,26 @@ func (r *Repo) injectSidecarDirs(rootHash object.Hash, dirs []string) (object.Ha
 		return rootHash, nil
 	}
 
+	root, err := os.OpenRoot(r.RootDir)
+	if err != nil {
+		return "", fmt.Errorf("open worktree root for sidecar dirs: %w", err)
+	}
+	defer root.Close()
+
 	// Collect sidecar subtree entries to add to the root tree.
 	var sidecarEntries []object.TreeEntry
 	for _, dir := range dirs {
-		absDir := filepath.Join(r.RootDir, dir)
-		info, err := os.Stat(absDir)
-		if err != nil || !info.IsDir() {
-			continue // directory does not exist or is not a directory
+		cleanDir, err := validateRepoPath(dir)
+		if err != nil {
+			continue
+		}
+		osRel := filepath.FromSlash(cleanDir)
+		info, err := root.Lstat(osRel)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			continue // directory does not exist, is a symlink, or is not a directory
 		}
 
-		subtreeHash, err := r.buildSidecarSubtree(absDir)
+		subtreeHash, err := r.buildSidecarSubtreeRoot(root, cleanDir)
 		if err != nil {
 			return "", fmt.Errorf("build sidecar subtree %q: %w", dir, err)
 		}
@@ -117,22 +127,38 @@ func (r *Repo) injectSidecarDirs(rootHash object.Hash, dirs []string) (object.Ha
 	return newHash, nil
 }
 
-// buildSidecarSubtree recursively walks a directory on disk, writes blobs for
-// each file, and returns a tree hash. Returns ("", nil) if the directory is
-// empty.
-func (r *Repo) buildSidecarSubtree(dir string) (object.Hash, error) {
-	dirEntries, err := os.ReadDir(dir)
+// buildSidecarSubtreeRoot recursively walks a directory strictly inside root
+// (rejecting symlinks and special files), writes blobs for each regular file,
+// and returns a tree hash. Returns ("", nil) if the directory is empty.
+func (r *Repo) buildSidecarSubtreeRoot(root *os.Root, relDir string) (object.Hash, error) {
+	f, err := root.Open(filepath.FromSlash(relDir))
 	if err != nil {
-		return "", fmt.Errorf("read dir %q: %w", dir, err)
+		return "", fmt.Errorf("open dir %q: %w", relDir, err)
 	}
+	dirEntries, readErr := f.ReadDir(-1)
+	_ = f.Close()
+	if readErr != nil {
+		return "", fmt.Errorf("read dir %q: %w", relDir, readErr)
+	}
+	sort.Slice(dirEntries, func(i, j int) bool { return dirEntries[i].Name() < dirEntries[j].Name() })
 
 	var entries []object.TreeEntry
 	for _, de := range dirEntries {
 		name := de.Name()
-		childPath := filepath.Join(dir, name)
-
-		if de.IsDir() {
-			subtreeHash, err := r.buildSidecarSubtree(childPath)
+		if err := validateRepoPathElement(name); err != nil {
+			continue
+		}
+		childRel := relDir + "/" + name
+		childOSRel := filepath.FromSlash(childRel)
+		info, err := root.Lstat(childOSRel)
+		if err != nil {
+			return "", fmt.Errorf("lstat sidecar entry %q: %w", childRel, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			continue // never follow or persist symlinks from sidecar directories
+		}
+		if info.IsDir() {
+			subtreeHash, err := r.buildSidecarSubtreeRoot(root, childRel)
 			if err != nil {
 				return "", err
 			}
@@ -145,14 +171,18 @@ func (r *Repo) buildSidecarSubtree(dir string) (object.Hash, error) {
 				Mode:        object.TreeModeDir,
 				SubtreeHash: subtreeHash,
 			})
-		} else {
-			data, err := os.ReadFile(childPath)
+		} else if info.Mode().IsRegular() {
+			const maxSidecarBlobBytes = 64 << 20
+			if info.Size() > maxSidecarBlobBytes {
+				return "", fmt.Errorf("sidecar file %q exceeds size limit (%d bytes)", childRel, info.Size())
+			}
+			data, err := root.ReadFile(childOSRel)
 			if err != nil {
-				return "", fmt.Errorf("read sidecar file %q: %w", childPath, err)
+				return "", fmt.Errorf("read sidecar file %q: %w", childRel, err)
 			}
 			blobHash, err := r.Store.WriteBlob(&object.Blob{Data: data})
 			if err != nil {
-				return "", fmt.Errorf("write sidecar blob %q: %w", childPath, err)
+				return "", fmt.Errorf("write sidecar blob %q: %w", childRel, err)
 			}
 			entries = append(entries, object.TreeEntry{
 				Name:     name,
