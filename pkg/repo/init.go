@@ -286,22 +286,34 @@ func (r *Repo) ResolveRef(name string) (object.Hash, error) {
 		return object.Hash(head), nil
 	}
 
-	// Determine the file to read. Refs are shared (use refsBaseDir), not
-	// worktree-specific.
-	var refPath string
-	if strings.HasPrefix(name, "refs/") {
-		refPath = filepath.Join(r.refsBaseDir(), name)
-	} else {
-		refPath = filepath.Join(r.refsBaseDir(), "refs", "heads", name)
-	}
-
-	data, err := os.ReadFile(refPath)
+	// Normalize and validate the ref name BEFORE touching the filesystem, and
+	// read strictly through an opened metadata root so symlinks cannot escape.
+	fullName, err := normalizeRefName(name)
 	if err != nil {
 		return "", fmt.Errorf("resolve ref %q: %w", name, err)
 	}
-	hashStr := strings.TrimRight(string(data), "\n")
+	baseDir := r.refsBaseDir()
+	root, err := os.OpenRoot(baseDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve ref %q: %w", name, err)
+	}
+	defer root.Close()
+
+	osRel := filepath.FromSlash(fullName)
+	info, err := root.Lstat(osRel)
+	if err != nil {
+		return "", fmt.Errorf("resolve ref %q: %w", name, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("resolve ref %q: not a regular file", name)
+	}
+	data, err := root.ReadFile(osRel)
+	if err != nil {
+		return "", fmt.Errorf("resolve ref %q: %w", name, err)
+	}
+	hashStr := strings.TrimRight(string(data), "\r\n")
 	if err := object.ValidateHash(hashStr); err != nil {
-		return "", fmt.Errorf("ref %q: %w", name, err)
+		return "", fmt.Errorf("ref %q: invalid object hash", name)
 	}
 	return object.Hash(hashStr), nil
 }
@@ -338,14 +350,21 @@ func (r *Repo) UpdateRefCAS(name string, h object.Hash, expectedOld ...object.Ha
 	if err != nil {
 		return fmt.Errorf("update ref %q: %w", name, err)
 	}
+	refRoot, err := os.OpenRoot(baseDir)
+	if err != nil {
+		return fmt.Errorf("update ref %q: open root: %w", name, err)
+	}
+	defer refRoot.Close()
 
-	dir := filepath.Dir(refPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("update ref %q: mkdir: %w", name, err)
+	osRel := filepath.FromSlash(name)
+	if relDir := filepath.Dir(osRel); relDir != "." && relDir != "" {
+		if err := refRoot.MkdirAll(relDir, 0o755); err != nil {
+			return fmt.Errorf("update ref %q: mkdir: %w", name, err)
+		}
 	}
 
-	lockPath := refPath + ".lock"
-	lockFile, err := acquireRefLock(lockPath)
+	lockRel := osRel + ".lock"
+	lockFile, err := acquireRefLockRoot(refRoot, lockRel)
 	if err != nil {
 		return fmt.Errorf("update ref %q: lock: %w", name, err)
 	}
@@ -355,11 +374,11 @@ func (r *Repo) UpdateRefCAS(name string, h object.Hash, expectedOld ...object.Ha
 			_ = lockFile.Close()
 		}
 		if cleanupLock {
-			_ = os.Remove(lockPath)
+			_ = refRoot.Remove(lockRel)
 		}
 	}()
 
-	oldHash, err := readRefHash(refPath)
+	oldHash, err := readRefHashRoot(refRoot, osRel)
 	if err != nil {
 		return fmt.Errorf("update ref %q: read old hash: %w", name, err)
 	}
@@ -385,7 +404,7 @@ func (r *Repo) UpdateRefCAS(name string, h object.Hash, expectedOld ...object.Ha
 	}
 	lockFile = nil
 
-	if err := os.Rename(lockPath, refPath); err != nil {
+	if err := refRoot.Rename(lockRel, osRel); err != nil {
 		return fmt.Errorf("update ref %q: rename: %w", name, err)
 	}
 	if err := fsyncParentDir(refPath); err != nil {
@@ -415,9 +434,16 @@ func (r *Repo) DeleteRefCAS(name string, expectedOld object.Hash) error {
 	if err != nil {
 		return fmt.Errorf("delete ref %q: %w", name, err)
 	}
-	lockPath := refPath + ".lock"
+	refRoot, err := os.OpenRoot(baseDir)
+	if err != nil {
+		return fmt.Errorf("delete ref %q: open root: %w", name, err)
+	}
+	defer refRoot.Close()
 
-	lockFile, err := acquireRefLock(lockPath)
+	osRel := filepath.FromSlash(name)
+	lockRel := osRel + ".lock"
+
+	lockFile, err := acquireRefLockRoot(refRoot, lockRel)
 	if err != nil {
 		return fmt.Errorf("delete ref %q: lock: %w", name, err)
 	}
@@ -425,11 +451,11 @@ func (r *Repo) DeleteRefCAS(name string, expectedOld object.Hash) error {
 		if lockFile != nil {
 			_ = lockFile.Close()
 		}
-		_ = os.Remove(lockPath)
+		_ = refRoot.Remove(lockRel)
 	}()
 
 	// Read under lock — authoritative check
-	oldHash, err := readRefHash(refPath)
+	oldHash, err := readRefHashRoot(refRoot, osRel)
 	if err != nil {
 		return fmt.Errorf("delete ref %q: read: %w", name, err)
 	}
@@ -443,7 +469,7 @@ func (r *Repo) DeleteRefCAS(name string, expectedOld object.Hash) error {
 		)
 	}
 
-	if err := os.Remove(refPath); err != nil {
+	if err := refRoot.Remove(osRel); err != nil {
 		return fmt.Errorf("delete ref %q: remove: %w", name, err)
 	}
 	if err := fsyncParentDir(refPath); err != nil {
@@ -453,19 +479,68 @@ func (r *Repo) DeleteRefCAS(name string, expectedOld object.Hash) error {
 	_ = lockFile.Close()
 	lockFile = nil
 
-	// Clean up empty parent directories up to refs/
-	dir := filepath.Dir(refPath)
-	refsDir := filepath.Join(baseDir, "refs")
-	for dir != refsDir && dir != baseDir {
-		entries, _ := os.ReadDir(dir)
-		if len(entries) > 0 {
+	// Clean up empty parent directories up to refs/ strictly inside refRoot.
+	relDir := filepath.Dir(osRel)
+	for relDir != "refs" && relDir != "." && relDir != "" {
+		if err := refRoot.Remove(relDir); err != nil {
 			break
 		}
-		os.Remove(dir)
-		dir = filepath.Dir(dir)
+		relDir = filepath.Dir(relDir)
 	}
 
 	return nil
+}
+
+func acquireRefLockRoot(root *os.Root, lockRel string) (*os.File, error) {
+	deadline := time.Now().Add(refLockWaitLimit)
+	for {
+		f, err := root.OpenFile(lockRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			return f, nil
+		}
+		if os.IsExist(err) {
+			if info, statErr := root.Lstat(lockRel); statErr == nil {
+				if time.Since(info.ModTime()) > 5*time.Minute {
+					_ = root.Remove(lockRel)
+					continue
+				}
+			}
+			if time.Now().After(deadline) {
+				return nil, fmt.Errorf("timeout waiting for lock %q (may be stale — remove manually if no graft process is running)", lockRel)
+			}
+			time.Sleep(refLockRetryDelay)
+			continue
+		}
+		return nil, err
+	}
+}
+
+func readRefHashRoot(root *os.Root, refRel string) (object.Hash, error) {
+	info, err := root.Lstat(refRel)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("ref file %q is not a regular file", refRel)
+	}
+	data, err := root.ReadFile(refRel)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	hashStr := strings.TrimSpace(string(data))
+	if hashStr == "" {
+		return "", nil
+	}
+	if err := object.ValidateHash(hashStr); err != nil {
+		return "", fmt.Errorf("ref file %q: invalid object hash", refRel)
+	}
+	return object.Hash(hashStr), nil
 }
 
 func acquireRefLock(lockPath string) (*os.File, error) {

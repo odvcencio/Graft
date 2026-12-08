@@ -143,7 +143,14 @@ func (c *Client) FetchMissingSidecars(ctx context.Context, packDir string) (int,
 	if err != nil {
 		return 0, err
 	}
-	var sidecars []PackSidecar
+	const (
+		maxGTQVBatchFiles = 256
+		maxGTQVBatchBytes = 512 << 20
+	)
+	var (
+		sidecars   []PackSidecar
+		totalBytes int64
+	)
 	for _, info := range listed {
 		if entry := present[strings.ToLower(info.Name)]; entry != nil {
 			if entry.Name() != info.Name {
@@ -154,6 +161,12 @@ func (c *Client) FetchMissingSidecars(ctx context.Context, packDir string) (int,
 			}
 			continue
 		}
+		if len(sidecars) >= maxGTQVBatchFiles {
+			return 0, fmt.Errorf("%w: GTQV sidecar batch exceeds %d files", ErrRemoteLimitExceeded, maxGTQVBatchFiles)
+		}
+		if totalBytes+info.Size > maxGTQVBatchBytes {
+			return 0, fmt.Errorf("%w: GTQV sidecar batch exceeds %d bytes", ErrRemoteLimitExceeded, maxGTQVBatchBytes)
+		}
 		sidecar, err := c.DownloadSidecar(ctx, info.Name)
 		if err != nil {
 			return 0, fmt.Errorf("download GTQV sidecar %q: %w", info.Name, err)
@@ -161,6 +174,7 @@ func (c *Client) FetchMissingSidecars(ctx context.Context, packDir string) (int,
 		if int64(len(sidecar.Data)) != info.Size {
 			return 0, fmt.Errorf("GTQV sidecar %q has size %d, listed as %d", info.Name, len(sidecar.Data), info.Size)
 		}
+		totalBytes += int64(len(sidecar.Data))
 		sidecars = append(sidecars, sidecar)
 	}
 	if filepath.Base(packDir) == "pack" {

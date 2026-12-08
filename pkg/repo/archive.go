@@ -59,11 +59,11 @@ func (r *Repo) Archive(w io.Writer, treeish string, opts ArchiveOptions) error {
 
 func (r *Repo) archiveTar(w io.Writer, entries []TreeFileEntry, prefix string) error {
 	tw := tar.NewWriter(w)
-	defer tw.Close()
 
 	for _, entry := range entries {
 		blob, err := r.Store.ReadBlob(entry.BlobHash)
 		if err != nil {
+			_ = tw.Close()
 			return fmt.Errorf("archive: read blob %s (%s): %w", entry.BlobHash, entry.Path, err)
 		}
 
@@ -79,23 +79,28 @@ func (r *Repo) archiveTar(w io.Writer, entries []TreeFileEntry, prefix string) e
 		}
 
 		if err := tw.WriteHeader(hdr); err != nil {
+			_ = tw.Close()
 			return fmt.Errorf("archive: write tar header %s: %w", entry.Path, err)
 		}
 		if _, err := tw.Write(blob.Data); err != nil {
+			_ = tw.Close()
 			return fmt.Errorf("archive: write tar data %s: %w", entry.Path, err)
 		}
 	}
 
+	if err := tw.Close(); err != nil {
+		return fmt.Errorf("archive: close tar: %w", err)
+	}
 	return nil
 }
 
 func (r *Repo) archiveZip(w io.Writer, entries []TreeFileEntry, prefix string) error {
 	zw := zip.NewWriter(w)
-	defer zw.Close()
 
 	for _, entry := range entries {
 		blob, err := r.Store.ReadBlob(entry.BlobHash)
 		if err != nil {
+			_ = zw.Close()
 			return fmt.Errorf("archive: read blob %s (%s): %w", entry.BlobHash, entry.Path, err)
 		}
 
@@ -108,16 +113,22 @@ func (r *Repo) archiveZip(w io.Writer, entries []TreeFileEntry, prefix string) e
 			Name:   name,
 			Method: zip.Deflate,
 		}
+		fh.SetMode(filePermFromMode(entry.Mode))
 
 		fw, err := zw.CreateHeader(fh)
 		if err != nil {
+			_ = zw.Close()
 			return fmt.Errorf("archive: create zip entry %s: %w", entry.Path, err)
 		}
 		if _, err := fw.Write(blob.Data); err != nil {
+			_ = zw.Close()
 			return fmt.Errorf("archive: write zip data %s: %w", entry.Path, err)
 		}
 	}
 
+	if err := zw.Close(); err != nil {
+		return fmt.Errorf("archive: close zip: %w", err)
+	}
 	return nil
 }
 

@@ -149,15 +149,18 @@ func GenerateSigningKey(path string) error {
 		return fmt.Errorf("close public key: %w", err)
 	}
 
-	if err := os.Rename(pubTmpName, path+".pub"); err != nil {
-		_ = os.Remove(pubTmpName)
-		_ = os.Remove(privTmpName)
-		return fmt.Errorf("install public key: %w", err)
-	}
+	// Install the private key BEFORE the public key so a crash or failure never
+	// exposes a newly published public key alongside a stale private key.
 	if err := os.Rename(privTmpName, path); err != nil {
+		_ = os.Remove(pubTmpName)
 		_ = os.Remove(privTmpName)
 		return fmt.Errorf("install private key: %w", err)
 	}
+	if err := os.Rename(pubTmpName, path+".pub"); err != nil {
+		_ = os.Remove(pubTmpName)
+		return fmt.Errorf("install public key: %w", err)
+	}
+	_ = fsyncParentDir(path)
 
 	return nil
 }

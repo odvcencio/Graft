@@ -229,30 +229,22 @@ func (r *Repo) revertToHEAD() error {
 		targetMap[f.Path] = f
 	}
 
-	// Remove all currently tracked files from disk.
+	// Remove all currently tracked files from disk using root-confined removal.
 	for path := range currentFiles {
-		absPath := filepath.Join(r.RootDir, filepath.FromSlash(path))
-		if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
+		if err := removeWorktreeFileSafe(r.RootDir, path); err != nil {
 			return fmt.Errorf("remove %q: %w", path, err)
 		}
-		r.removeEmptyParents(filepath.Dir(absPath))
+		removeEmptyParentsSafe(r.RootDir, path)
 	}
 
-	// Write all files from HEAD tree.
+	// Write all files from HEAD tree using root-confined safe writes.
 	for _, f := range targetFiles {
-		absPath := filepath.Join(r.RootDir, filepath.FromSlash(f.Path))
-
-		dir := filepath.Dir(absPath)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("mkdir %q: %w", dir, err)
-		}
-
 		blob, err := r.Store.ReadBlob(f.BlobHash)
 		if err != nil {
 			return fmt.Errorf("read blob for %q: %w", f.Path, err)
 		}
 
-		if err := os.WriteFile(absPath, blob.Data, filePermFromMode(f.Mode)); err != nil {
+		if err := writeWorktreeFileSafe(r.RootDir, f.Path, blob.Data, filePermFromMode(f.Mode)); err != nil {
 			return fmt.Errorf("write %q: %w", f.Path, err)
 		}
 	}
@@ -399,6 +391,27 @@ func (r *Repo) stashApplyMerge(index int) (result *StashApplyResult, err error) 
 	mergeResult, err := r.threeWayTreeMerge(baseMap, oursMap, theirsMap)
 	if err != nil {
 		return nil, fmt.Errorf("stash: %w", err)
+	}
+
+	// Preflight: refuse to overwrite dirty worktree edits on paths affected by the stash.
+	affected := make(map[string]struct{}, len(mergeResult.Files)+len(mergeResult.DeletedPaths))
+	for _, f := range mergeResult.Files {
+		if f.Status != "unchanged" {
+			affected[f.Path] = struct{}{}
+		}
+	}
+	for _, p := range mergeResult.DeletedPaths {
+		affected[p] = struct{}{}
+	}
+	if statusEntries, stErr := r.Status(); stErr == nil {
+		for _, se := range statusEntries {
+			if _, hit := affected[se.Path]; !hit {
+				continue
+			}
+			if se.WorkStatus == StatusDirty || se.WorkStatus == StatusModified || se.WorkStatus == StatusDeleted || se.WorkStatus == StatusUntracked {
+				return nil, fmt.Errorf("stash apply: local changes to %q would be overwritten; commit or stash them first", se.Path)
+			}
+		}
 	}
 
 	touchedPaths := []string{

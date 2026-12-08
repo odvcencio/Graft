@@ -198,6 +198,10 @@ func ResolvePackEntries(entries []PackEntry) ([]PackEntry, error) {
 	}
 	byHash := make(map[Hash]int, len(entries))
 
+	// Track cumulative resolved bytes across the whole pack so delta chains
+	// cannot blow past MaxPackTotalBytes.
+	var totalResolvedBytes uint64
+
 	// Guard against pathological delta chains that would cause O(n^2)
 	// resolution passes. In practice, well-formed packs resolve in at most
 	// O(depth) passes where depth is the maximum delta chain length.
@@ -211,6 +215,10 @@ func ResolvePackEntries(entries []PackEntry) ([]PackEntry, error) {
 
 			switch entry.Type {
 			case PackCommit, PackTree, PackBlob, PackTag:
+				totalResolvedBytes += uint64(len(entry.Data))
+				if totalResolvedBytes > MaxPackTotalBytes {
+					return nil, fmt.Errorf("entry %d: cumulative resolved pack size exceeds limit %d", i, MaxPackTotalBytes)
+				}
 				resolved[i] = entry
 				if resolved[i].OriginalType == 0 {
 					resolved[i].OriginalType = entry.Type
@@ -237,6 +245,10 @@ func ResolvePackEntries(entries []PackEntry) ([]PackEntry, error) {
 				if uint64(len(out)) > MaxPackEntryBytes {
 					return nil, fmt.Errorf("entry %d: resolved ofs-delta size %d exceeds limit %d", i, len(out), MaxPackEntryBytes)
 				}
+				totalResolvedBytes += uint64(len(out))
+				if totalResolvedBytes > MaxPackTotalBytes {
+					return nil, fmt.Errorf("entry %d: cumulative resolved pack size exceeds limit %d", i, MaxPackTotalBytes)
+				}
 				r := entry
 				r.Type = resolved[baseIndex].Type
 				r.Data = out
@@ -258,6 +270,10 @@ func ResolvePackEntries(entries []PackEntry) ([]PackEntry, error) {
 				}
 				if uint64(len(out)) > MaxPackEntryBytes {
 					return nil, fmt.Errorf("entry %d: resolved ref-delta size %d exceeds limit %d", i, len(out), MaxPackEntryBytes)
+				}
+				totalResolvedBytes += uint64(len(out))
+				if totalResolvedBytes > MaxPackTotalBytes {
+					return nil, fmt.Errorf("entry %d: cumulative resolved pack size exceeds limit %d", i, MaxPackTotalBytes)
 				}
 				r := entry
 				r.Type = resolved[baseIndex].Type

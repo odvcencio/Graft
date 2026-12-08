@@ -347,12 +347,18 @@ func applyDelta(base, delta []byte) ([]byte, error) {
 			if offset < 0 || size < 0 || offset+size > int64(len(base)) {
 				return nil, fmt.Errorf("delta copy out of bounds")
 			}
+			if uint64(len(out))+uint64(size) > resultSize {
+				return nil, fmt.Errorf("delta copy exceeds declared result size %d", resultSize)
+			}
 			out = append(out, base[offset:offset+size]...)
 			continue
 		}
 
 		if cmd == 0 {
 			return nil, fmt.Errorf("invalid delta command: 0")
+		}
+		if uint64(len(out))+uint64(cmd) > resultSize {
+			return nil, fmt.Errorf("delta insert exceeds declared result size %d", resultSize)
 		}
 		insert := make([]byte, int(cmd))
 		if _, err := io.ReadFull(dr, insert); err != nil {

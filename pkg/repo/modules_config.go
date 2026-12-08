@@ -182,7 +182,8 @@ func stripInlineComment(value string) string {
 }
 
 // validateModuleEntry checks that a completed ModuleEntry has the required
-// fields and does not violate mutual-exclusion rules.
+// fields, confines its path and metadata name safely inside the repository,
+// and does not violate mutual-exclusion rules.
 func validateModuleEntry(e *ModuleEntry) error {
 	if e.URL == "" {
 		return fmt.Errorf("url is required")
@@ -190,6 +191,14 @@ func validateModuleEntry(e *ModuleEntry) error {
 	if e.Path == "" {
 		return fmt.Errorf("path is required")
 	}
+	if _, err := validateRepoPath(filepath.ToSlash(e.Name)); err != nil {
+		return fmt.Errorf("invalid module name %q: %w", e.Name, err)
+	}
+	cleanPath, err := validateRepoPath(filepath.ToSlash(e.Path))
+	if err != nil {
+		return fmt.Errorf("invalid module path %q: %w", e.Path, err)
+	}
+	e.Path = cleanPath
 	if e.Track != "" && e.Pin != "" {
 		return fmt.Errorf("track and pin are mutually exclusive")
 	}

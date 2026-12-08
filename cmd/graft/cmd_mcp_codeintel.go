@@ -2,13 +2,13 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/odvcencio/graft/pkg/codegraph"
 	"github.com/odvcencio/graft/pkg/entity"
+	"github.com/odvcencio/graft/pkg/repo"
 )
 
 // mcpCodeintelToolDefs returns Layer 1 VCS code-intelligence MCP tools.
@@ -136,11 +136,7 @@ func mcpToolCIEntities(args map[string]any) (any, error) {
 		return nil, fmt.Errorf("open repo: %w", err)
 	}
 
-	absPath := filepath.Join(r.RootDir, file)
-	if !strings.HasPrefix(absPath, r.RootDir+string(filepath.Separator)) && absPath != r.RootDir {
-		return nil, fmt.Errorf("file path escapes repository root")
-	}
-	source, err := os.ReadFile(absPath)
+	source, err := repo.ReadWorktreeFileSafe(r.RootDir, filepath.ToSlash(file), 32<<20)
 	if err != nil {
 		return nil, fmt.Errorf("read file: %w", err)
 	}

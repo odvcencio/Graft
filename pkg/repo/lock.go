@@ -43,8 +43,9 @@ type RepositoryLockStatus struct {
 }
 
 type RepositoryLock struct {
-	repo *Repo
-	path string
+	repo      *Repo
+	path      string
+	ownerData []byte
 }
 
 func currentGoroutineID() uint64 {
@@ -166,7 +167,9 @@ func (r *Repo) AcquireRepositoryLock(operation string) (*RepositoryLock, error) 
 			return nil, fmt.Errorf("repository lock: create temp: %w", tmpErr)
 		}
 		tmpPath := tmp.Name()
-		if writeErr := writeRepositoryLockFile(tmp, repositoryLockInfo(operation)); writeErr != nil {
+		ownerInfo := repositoryLockInfo(operation)
+		ownerBytes, _ := json.MarshalIndent(ownerInfo, "", "  ")
+		if writeErr := writeRepositoryLockFile(tmp, ownerInfo); writeErr != nil {
 			_ = tmp.Close()
 			_ = os.Remove(tmpPath)
 			return nil, writeErr
@@ -182,13 +185,13 @@ func (r *Repo) AcquireRepositoryLock(operation string) (*RepositoryLock, error) 
 				_ = os.Remove(lockPath)
 				return nil, fmt.Errorf("repository lock: sync parent: %w", err)
 			}
-			return &RepositoryLock{repo: r, path: lockPath}, nil
+			return &RepositoryLock{repo: r, path: lockPath, ownerData: ownerBytes}, nil
 		}
 		if !errors.Is(linkErr, os.ErrExist) {
 			// Fallback for filesystems that disallow hard links.
 			f, err := os.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 			if err == nil {
-				if writeErr := writeRepositoryLockFile(f, repositoryLockInfo(operation)); writeErr != nil {
+				if writeErr := writeRepositoryLockFile(f, ownerInfo); writeErr != nil {
 					_ = f.Close()
 					_ = os.Remove(lockPath)
 					return nil, writeErr
@@ -201,7 +204,7 @@ func (r *Repo) AcquireRepositoryLock(operation string) (*RepositoryLock, error) 
 					_ = os.Remove(lockPath)
 					return nil, fmt.Errorf("repository lock: sync parent: %w", err)
 				}
-				return &RepositoryLock{repo: r, path: lockPath}, nil
+				return &RepositoryLock{repo: r, path: lockPath, ownerData: ownerBytes}, nil
 			}
 			if !errors.Is(err, os.ErrExist) {
 				return nil, fmt.Errorf("repository lock: acquire: %w", err)
@@ -213,10 +216,23 @@ func (r *Repo) AcquireRepositoryLock(operation string) (*RepositoryLock, error) 
 			return nil, statusErr
 		}
 		if status.Exists && status.Stale {
-			if removeErr := os.Remove(lockPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-				return nil, fmt.Errorf("repository lock: remove stale lock: %w", removeErr)
+			// Serialize stale lock reclamation through a separate reclaim lock so
+			// two recovering processes cannot observe the same stale owner and
+			// unlink the successor's live lock.
+			reclaimLock := lockPath + ".reclaim"
+			if rf, rErr := os.OpenFile(reclaimLock, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644); rErr == nil {
+				_ = rf.Close()
+				if curBytes, readErr := os.ReadFile(lockPath); readErr == nil && bytes.Equal(curBytes, status.RawData) {
+					if removeErr := os.Remove(lockPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+						_ = os.Remove(reclaimLock)
+						return nil, fmt.Errorf("repository lock: remove stale lock: %w", removeErr)
+					}
+					_ = fsyncParentDir(lockPath)
+				}
+				_ = os.Remove(reclaimLock)
+			} else if info, stErr := os.Stat(reclaimLock); stErr == nil && time.Since(info.ModTime()) > 30*time.Second {
+				_ = os.Remove(reclaimLock)
 			}
-			_ = fsyncParentDir(lockPath)
 			continue
 		}
 		if time.Now().After(deadline) {
@@ -229,6 +245,22 @@ func (r *Repo) AcquireRepositoryLock(operation string) (*RepositoryLock, error) 
 func (l *RepositoryLock) Release() error {
 	if l == nil || l.path == "" {
 		return nil
+	}
+	// Verify we still own the lock file before unlinking so a delayed release
+	// after forced reclamation cannot unlink a successor's live lock.
+	if len(l.ownerData) > 0 {
+		cur, readErr := os.ReadFile(l.path)
+		if readErr != nil {
+			if errors.Is(readErr, os.ErrNotExist) {
+				l.path = ""
+				return nil
+			}
+			return fmt.Errorf("repository lock: verify owner before release: %w", readErr)
+		}
+		if !bytes.Equal(bytes.TrimSpace(cur), bytes.TrimSpace(l.ownerData)) {
+			l.path = ""
+			return nil
+		}
 	}
 	err := os.Remove(l.path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {

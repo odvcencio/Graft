@@ -89,6 +89,35 @@ func (s *Store) gcWithReachableSet(reachable map[Hash]struct{}) (*GCSummary, err
 		return nil, fmt.Errorf("gc: mkdir pack dir: %w", err)
 	}
 
+	// Split loose objects into reader-compatible pack batches (below MaxPackEntries)
+	// so GC never produces a single pack that Store.Verify/ReadPack rejects.
+	maxPerPack := int(MaxPackEntries)
+	if maxPerPack <= 0 {
+		maxPerPack = 500_000
+	}
+	if len(toPack) > maxPerPack {
+		total := &GCSummary{}
+		for start := 0; start < len(toPack); start += maxPerPack {
+			end := start + maxPerPack
+			if end > len(toPack) {
+				end = len(toPack)
+			}
+			part, err := s.gcPackBatch(packDir, toPack[start:end])
+			if err != nil {
+				return nil, err
+			}
+			total.PackedObjects += part.PackedObjects
+			total.PrunedObjects += part.PrunedObjects
+			total.PackFile = part.PackFile
+			total.IndexFile = part.IndexFile
+		}
+		return total, nil
+	}
+	return s.gcPackBatch(packDir, toPack)
+}
+
+func (s *Store) gcPackBatch(packDir string, toPack []Hash) (*GCSummary, error) {
+
 	packTmp, err := os.CreateTemp(packDir, ".tmp-pack-*.pack")
 	if err != nil {
 		return nil, fmt.Errorf("gc: create pack temp file: %w", err)
@@ -166,6 +195,10 @@ func (s *Store) gcWithReachableSet(reachable map[Hash]struct{}) (*GCSummary, err
 		_ = packTmp.Close()
 		return nil, fmt.Errorf("gc: finalize pack: %w", err)
 	}
+	if err := packTmp.Sync(); err != nil {
+		_ = packTmp.Close()
+		return nil, fmt.Errorf("gc: sync pack temp file: %w", err)
+	}
 	if err := packTmp.Close(); err != nil {
 		return nil, fmt.Errorf("gc: close pack temp file: %w", err)
 	}
@@ -196,6 +229,11 @@ func (s *Store) gcWithReachableSet(reachable map[Hash]struct{}) (*GCSummary, err
 		_ = os.Remove(packPath)
 		return nil, fmt.Errorf("gc: write pack index: %w", err)
 	}
+	if err := idxTmp.Sync(); err != nil {
+		_ = idxTmp.Close()
+		_ = os.Remove(packPath)
+		return nil, fmt.Errorf("gc: sync index temp file: %w", err)
+	}
 	if err := idxTmp.Close(); err != nil {
 		_ = os.Remove(packPath)
 		return nil, fmt.Errorf("gc: close index temp file: %w", err)
@@ -205,6 +243,9 @@ func (s *Store) gcWithReachableSet(reachable map[Hash]struct{}) (*GCSummary, err
 		return nil, fmt.Errorf("gc: rename index file: %w", err)
 	}
 	idxTmpRemoved = true
+	if err := syncDir(packDir); err != nil {
+		return nil, fmt.Errorf("gc: sync pack dir: %w", err)
+	}
 
 	// Invalidate the in-memory pack index cache so subsequent reads pick up
 	// the newly written index.
@@ -234,6 +275,19 @@ func (s *Store) gcWithReachableSet(reachable map[Hash]struct{}) (*GCSummary, err
 		PackFile:      filepath.Base(packPath),
 		IndexFile:     filepath.Base(idxPath),
 	}, nil
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // Verify checks object integrity across loose objects and pack/index entries.

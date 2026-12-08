@@ -48,14 +48,20 @@ func newPushCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			var pinnedHash object.Hash
 			if requireSigned || strings.TrimSpace(allowedSignersPath) != "" {
 				_, localRef, _, err := resolvePushRefNames(r, branch)
 				if err != nil {
 					return err
 				}
-				if err := verifyPushSignaturePolicy(r, localRef, requireSigned, allowedSignersPath); err != nil {
+				resolvedHash, err := r.ResolveRef(localRef)
+				if err != nil {
+					return fmt.Errorf("resolve local ref %q: %w", localRef, err)
+				}
+				if err := verifyPushSignaturePolicy(r, localRef, resolvedHash, requireSigned, allowedSignersPath); err != nil {
 					return verificationFailureError(err)
 				}
+				pinnedHash = resolvedHash
 			}
 			if checkOnly {
 				if transport == remoteTransportGit {
@@ -76,9 +82,12 @@ func newPushCmd() *cobra.Command {
 				return nil
 			}
 			if transport == remoteTransportGit {
+				if requireSigned || strings.TrimSpace(allowedSignersPath) != "" {
+					return verificationFailureError(fmt.Errorf("signed push policy is not supported over git bridge auto-snapshot transport; push to a native graft/orchard remote or push a verified git ref directly"))
+				}
 				return pushViaGit(cmd, r, remoteURL, branch, force)
 			}
-			return pushBranchGot(cmd, r, remoteName, remoteURL, branch, force)
+			return pushBranchGot(cmd, r, remoteName, remoteURL, branch, force, pinnedHash)
 		},
 	}
 
@@ -89,10 +98,17 @@ func newPushCmd() *cobra.Command {
 	return cmd
 }
 
-func verifyPushSignaturePolicy(r *repo.Repo, localRef string, requireSigned bool, allowedSignersPath string) error {
+func verifyPushSignaturePolicy(r *repo.Repo, localRef string, targetHash object.Hash, requireSigned bool, allowedSignersPath string) error {
 	switch {
 	case strings.HasPrefix(localRef, "refs/heads/"):
-		results, err := collectSignatureResultsFromRef(r, localRef, 0, allowedSignersPath)
+		_, shallowTruncated, err := r.WalkReachableCommitsDetailed(targetHash, 0)
+		if err != nil {
+			return err
+		}
+		if shallowTruncated {
+			return fmt.Errorf("cannot satisfy full-history signature policy on shallow clone (history truncated at shallow boundary)")
+		}
+		results, err := collectSignatureResultsFromHash(r, targetHash, 0, allowedSignersPath)
 		if err != nil {
 			return err
 		}
@@ -106,6 +122,9 @@ func verifyPushSignaturePolicy(r *repo.Repo, localRef string, requireSigned bool
 		if err != nil {
 			return err
 		}
+		if result.TagHash != "" && targetHash != "" && result.TagHash != targetHash {
+			return fmt.Errorf("tag %q changed concurrently during signature verification", name)
+		}
 		if !tagVerificationOK(result, requireSigned) {
 			return tagVerificationError(result, requireSigned)
 		}
@@ -115,14 +134,17 @@ func verifyPushSignaturePolicy(r *repo.Repo, localRef string, requireSigned bool
 	}
 }
 
-func pushBranchGot(cmd *cobra.Command, r *repo.Repo, remoteName, remoteURL, branch string, force bool) error {
+func pushBranchGot(cmd *cobra.Command, r *repo.Repo, remoteName, remoteURL, branch string, force bool, pinnedHash object.Hash) error {
 	pushTarget, localRef, remoteRef, err := resolvePushRefNames(r, branch)
 	if err != nil {
 		return err
 	}
-	localHash, err := r.ResolveRef(localRef)
-	if err != nil {
-		return fmt.Errorf("resolve local ref %q: %w", localRef, err)
+	localHash := pinnedHash
+	if localHash == "" {
+		localHash, err = r.ResolveRef(localRef)
+		if err != nil {
+			return fmt.Errorf("resolve local ref %q: %w", localRef, err)
+		}
 	}
 
 	client, err := remote.NewClient(remoteURL)
@@ -168,6 +190,14 @@ func pushBranchGot(cmd *cobra.Command, r *repo.Repo, remoteName, remoteURL, bran
 
 	if hasRemote && remoteHash == localHash {
 		_ = r.UpdateRef(remoteTrackingRefName(remoteName, remoteRef), remoteHash)
+		// Still reconcile LFS objects and GTQV sidecars on equal-tip retries so
+		// previously interrupted content uploads can recover cleanly.
+		lfsClient := remote.NewLFSClient(client)
+		if lfsCount, lfsErr := r.PushLFSObjects(cmd.Context(), lfsClient, localHash); lfsErr != nil {
+			return fmt.Errorf("push: sync LFS objects: %w", lfsErr)
+		} else if lfsCount > 0 {
+			fmt.Fprintf(cmd.OutOrStdout(), "pushed %d LFS objects\n", lfsCount)
+		}
 		if _, sidecarErr := client.PushMissingSidecars(cmd.Context(), r.VectorPackDir()); sidecarErr != nil {
 			return fmt.Errorf("push: sync vector sidecars: %w", sidecarErr)
 		}
@@ -217,6 +247,17 @@ func pushBranchGot(cmd *cobra.Command, r *repo.Repo, remoteName, remoteURL, bran
 		return err
 	}
 
+	// Upload required LFS objects BEFORE publishing the remote ref so consumers
+	// never observe a published commit referencing unavailable LFS content.
+	lfsClient := remote.NewLFSClient(client)
+	lfsCount, err := r.PushLFSObjects(cmd.Context(), lfsClient, localHash)
+	if err != nil {
+		return fmt.Errorf("push: upload LFS objects before ref update: %w", err)
+	}
+	if lfsCount > 0 {
+		fmt.Fprintf(cmd.OutOrStdout(), "pushed %d LFS objects\n", lfsCount)
+	}
+
 	old := object.Hash("")
 	if hasRemote {
 		old = remoteHash
@@ -256,15 +297,6 @@ func pushBranchGot(cmd *cobra.Command, r *repo.Repo, remoteName, remoteURL, bran
 			ObjectsPushed: uploaded,
 		})
 		_ = repo.RunHooksForPointWithOptions(cmd.Context(), r.RootDir, postPushHooks, payload, false, hookOptions)
-	}
-
-	// Push LFS objects referenced by the commit.
-	lfsClient := remote.NewLFSClient(client)
-	lfsCount, err := r.PushLFSObjects(cmd.Context(), lfsClient, localHash)
-	if err != nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "warning: LFS push failed: %v\n", err)
-	} else if lfsCount > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "pushed %d LFS objects\n", lfsCount)
 	}
 
 	// Synchronize GTQV pack vector sidecars when supported by the remote.

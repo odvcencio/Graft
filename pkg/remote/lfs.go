@@ -107,7 +107,7 @@ func (lc *LFSClient) BatchRequest(ctx context.Context, req LFSBatchRequest) (*LF
 	httpReq.Header.Set("Accept", lfsMediaType)
 	lc.applyAuth(httpReq)
 
-	resp, err := lc.HTTPClient.Do(httpReq)
+	resp, err := lc.doWithRedirectPolicy(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("lfs batch: %w", err)
 	}
@@ -157,7 +157,7 @@ func (lc *LFSClient) Upload(ctx context.Context, action LFSAction, content io.Re
 		lc.applyAuth(req)
 	}
 
-	resp, err := lc.HTTPClient.Do(req)
+	resp, err := lc.doWithRedirectPolicy(req)
 	if err != nil {
 		return fmt.Errorf("lfs upload: %w", err)
 	}
@@ -191,7 +191,7 @@ func (lc *LFSClient) Download(ctx context.Context, action LFSAction) (io.ReadClo
 		lc.applyAuth(req)
 	}
 
-	resp, err := lc.HTTPClient.Do(req)
+	resp, err := lc.doWithRedirectPolicy(req)
 	if err != nil {
 		return nil, fmt.Errorf("lfs download: %w", err)
 	}
@@ -214,13 +214,55 @@ type limitedReadCloser struct {
 	io.Closer
 }
 
+func normalizedHTTPPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return "80"
+	}
+	return ""
+}
+
 func sameHTTPOrigin(baseRaw, targetRaw string) bool {
 	base, err1 := url.Parse(strings.TrimSpace(baseRaw))
 	target, err2 := url.Parse(strings.TrimSpace(targetRaw))
 	if err1 != nil || err2 != nil || base.Scheme == "" || target.Scheme == "" {
 		return false
 	}
-	return strings.EqualFold(base.Scheme, target.Scheme) && strings.EqualFold(base.Host, target.Host)
+	return strings.EqualFold(base.Scheme, target.Scheme) &&
+		strings.EqualFold(base.Hostname(), target.Hostname()) &&
+		normalizedHTTPPort(base) == normalizedHTTPPort(target)
+}
+
+func strictOriginRedirectPolicy(originRaw string) func(req *http.Request, via []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		if req.URL == nil || (!strings.EqualFold(req.URL.Scheme, "http") && !strings.EqualFold(req.URL.Scheme, "https")) {
+			return fmt.Errorf("redirect to disallowed scheme %q", req.URL.Scheme)
+		}
+		prev := via[len(via)-1]
+		if prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return fmt.Errorf("refusing HTTPS to HTTP redirect")
+		}
+		if !sameHTTPOrigin(originRaw, req.URL.String()) {
+			req.Header.Del("Authorization")
+			req.Header.Del("Proxy-Authorization")
+			req.Header.Del("Cookie")
+		}
+		return nil
+	}
+}
+
+func (lc *LFSClient) doWithRedirectPolicy(req *http.Request) (*http.Response, error) {
+	clientCopy := *lc.HTTPClient
+	clientCopy.CheckRedirect = strictOriginRedirectPolicy(lc.BaseURL)
+	return clientCopy.Do(req)
 }
 
 func (lc *LFSClient) applyAuth(req *http.Request) {

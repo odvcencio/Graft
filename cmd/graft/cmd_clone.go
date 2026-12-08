@@ -155,7 +155,8 @@ func newCloneCmd() *cobra.Command {
 
 			// First checkout by commit hash while HEAD still points to an
 			// unborn branch, so clean-tree checks do not fail on initial clone.
-			if err := r.Checkout(string(selectedHash)); err != nil {
+			// Defer module sync to syncModulesAfterClone so --no-modules is respected.
+			if err := r.CheckoutWithOptions(string(selectedHash), repo.CheckoutOptions{SkipModuleSync: true}); err != nil {
 				return err
 			}
 			if err := r.UpdateRef("refs/heads/"+selectedBranch, selectedHash); err != nil {

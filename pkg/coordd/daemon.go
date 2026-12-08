@@ -370,7 +370,7 @@ func (d *Daemon) RunOnce() ([]Event, error) {
 }
 
 func CaptureSnapshot(r *repo.Repo, activeAgentID string, statusEntries []repo.StatusEntry, fileLimit int) (*Snapshot, error) {
-	summary := summarizeWorktree(statusEntries)
+	summary := summarizeWorktreeWithRoot(r.RootDir, statusEntries)
 	if summary.Changed == 0 {
 		return nil, nil
 	}
@@ -389,9 +389,9 @@ func CaptureSnapshot(r *repo.Repo, activeAgentID string, statusEntries []repo.St
 			IndexStatus: fileStatusName(status.IndexStatus),
 			WorkStatus:  fileStatusName(status.WorkStatus),
 		}
-		absPath := filepath.Join(r.RootDir, filepath.FromSlash(status.Path))
+		const maxSnapshotFileBytes = 32 << 20
 		if len(entries) < fileLimit {
-			if data, err := os.ReadFile(absPath); err == nil {
+			if data, err := repo.ReadWorktreeFileSafe(r.RootDir, status.Path, maxSnapshotFileBytes); err == nil {
 				h, err := r.Store.WriteBlob(&object.Blob{Data: data})
 				if err != nil {
 					return nil, fmt.Errorf("write snapshot blob for %s: %w", status.Path, err)
@@ -652,7 +652,7 @@ func (d *Daemon) collectState() (*State, []repo.StatusEntry, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("repo status: %w", err)
 	}
-	worktree := summarizeWorktree(statusEntries)
+	worktree := summarizeWorktreeWithRoot(d.repo.RootDir, statusEntries)
 
 	feedHead := collectFeedHeadDigest(d.repo)
 
@@ -730,6 +730,10 @@ func collectFeedHeadDigest(r *repo.Repo) string {
 }
 
 func summarizeWorktree(entries []repo.StatusEntry) WorktreeSummary {
+	return summarizeWorktreeWithRoot("", entries)
+}
+
+func summarizeWorktreeWithRoot(rootDir string, entries []repo.StatusEntry) WorktreeSummary {
 	var summary WorktreeSummary
 	var keys []string
 	var paths []string
@@ -755,7 +759,16 @@ func summarizeWorktree(entries []repo.StatusEntry) WorktreeSummary {
 			summary.Conflicts++
 		}
 
-		keys = append(keys, fmt.Sprintf("%s|%s|%s", entry.Path, fileStatusName(entry.IndexStatus), fileStatusName(entry.WorkStatus)))
+		contentTag := ""
+		if rootDir != "" {
+			if data, err := repo.ReadWorktreeFileSafe(rootDir, entry.Path, 8<<20); err == nil {
+				sum := sha256.Sum256(data)
+				contentTag = hex.EncodeToString(sum[:8])
+			} else if info, stErr := os.Lstat(filepath.Join(rootDir, filepath.FromSlash(entry.Path))); stErr == nil {
+				contentTag = fmt.Sprintf("%d:%d", info.Size(), info.ModTime().UnixNano())
+			}
+		}
+		keys = append(keys, fmt.Sprintf("%s|%s|%s|%s", entry.Path, fileStatusName(entry.IndexStatus), fileStatusName(entry.WorkStatus), contentTag))
 		paths = append(paths, entry.Path)
 	}
 

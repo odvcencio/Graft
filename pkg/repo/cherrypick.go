@@ -134,24 +134,29 @@ func (r *Repo) CherryPick(targetHash object.Hash) (*CherryPickResult, error) {
 		return nil, fmt.Errorf("cherry-pick: %w", err)
 	}
 
+	// Preflight worktree & staging so unrelated staged edits or dirty affected files are never clobbered or absorbed.
+	affected := make(map[string]bool, len(mergeResult.Files)+len(mergeResult.DeletedPaths))
+	for _, f := range mergeResult.Files {
+		if f.Status != "unchanged" {
+			affected[f.Path] = true
+		}
+	}
+	for _, p := range mergeResult.DeletedPaths {
+		affected[p] = true
+	}
+	if err := r.preflightMergeWorktree(affected); err != nil {
+		return nil, fmt.Errorf("cherry-pick: %w", err)
+	}
+
 	// Apply results to the working directory.
 	if err := r.applyThreeWayResult(mergeResult); err != nil {
 		return nil, fmt.Errorf("cherry-pick: %w", err)
 	}
 
-	// If there are conflicts, save state and return typed error.
+	// If there are conflicts, record proper conflict staging entries so --continue cannot commit unresolved conflicts.
 	if mergeResult.HasConflicts {
-		// Stage the conflicted files so the user can see them and resolve.
-		var pathsToStage []string
-		for _, f := range mergeResult.Files {
-			if f.Status != "unchanged" && f.Status != "deleted" {
-				pathsToStage = append(pathsToStage, f.Path)
-			}
-		}
-		if len(pathsToStage) > 0 {
-			if err := r.Add(pathsToStage); err != nil {
-				return nil, fmt.Errorf("cherry-pick: stage conflicts: %w", err)
-			}
+		if err := r.stageSequencerConflicts(mergeResult, baseMap, oursMap, theirsMap); err != nil {
+			return nil, fmt.Errorf("cherry-pick: stage conflicts: %w", err)
 		}
 
 		// Save sequencer state.

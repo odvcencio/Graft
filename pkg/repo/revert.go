@@ -107,19 +107,10 @@ func (r *Repo) Revert(targetHash object.Hash) (*RevertResult, error) {
 		return nil, fmt.Errorf("revert: %w", err)
 	}
 
-	// If there are conflicts, save sequencer state and return error.
+	// If there are conflicts, record proper conflict staging entries so --continue cannot commit unresolved conflicts.
 	if mergeResult.HasConflicts {
-		// Stage the written files for the conflict state.
-		var pathsToStage []string
-		for _, f := range mergeResult.Files {
-			if f.Status != "unchanged" && f.Status != "deleted" {
-				pathsToStage = append(pathsToStage, f.Path)
-			}
-		}
-		if len(pathsToStage) > 0 {
-			if stageErr := r.Add(pathsToStage); stageErr != nil {
-				return nil, fmt.Errorf("revert: stage conflicts: %w", stageErr)
-			}
+		if stageErr := r.stageSequencerConflicts(mergeResult, baseMap, oursMap, theirsMap); stageErr != nil {
+			return nil, fmt.Errorf("revert: stage conflicts: %w", stageErr)
 		}
 
 		if err := r.writeRevertState(targetHash, headHash); err != nil {

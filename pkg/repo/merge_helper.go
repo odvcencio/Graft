@@ -2,11 +2,13 @@ package repo
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/odvcencio/graft/pkg/entity"
 	"github.com/odvcencio/graft/pkg/merge"
+	"github.com/odvcencio/graft/pkg/object"
 )
 
 // ThreeWayFileResult holds the outcome of a three-way merge for a single file.
@@ -197,10 +199,30 @@ func (r *Repo) threeWayTreeMerge(
 
 		case !inBase && inOurs && inTheirs:
 			// Added in both.
-			if oursMap[path].BlobHash == theirsMap[path].BlobHash {
+			if oursMap[path].BlobHash == theirsMap[path].BlobHash &&
+				normalizeFileMode(oursMap[path].Mode) == normalizeFileMode(theirsMap[path].Mode) {
 				result.Files = append(result.Files, ThreeWayFileResult{
 					Path:   path,
 					Status: "unchanged",
+				})
+				continue
+			}
+			if oursMap[path].BlobHash == theirsMap[path].BlobHash {
+				// Same content, conflicting executable modes added concurrently.
+				oursData, err := r.readBlobData(oursMap[path].BlobHash)
+				if err != nil {
+					return nil, err
+				}
+				result.HasConflicts = true
+				result.TotalConflicts++
+				result.ConflictDetails = append(result.ConflictDetails, path)
+				result.Files = append(result.Files, ThreeWayFileResult{
+					Path:       path,
+					Content:    oursData,
+					Mode:       normalizeFileMode(oursMap[path].Mode),
+					Status:     "conflict",
+					Conflicts:  1,
+					Confidence: merge.MergeConfidenceConflictRequired,
 				})
 				continue
 			}
@@ -228,7 +250,8 @@ func (r *Repo) threeWayTreeMerge(
 
 		case inBase && inOurs && !inTheirs:
 			// Deleted by theirs.
-			if oursMap[path].BlobHash == baseMap[path].BlobHash {
+			if oursMap[path].BlobHash == baseMap[path].BlobHash &&
+				normalizeFileMode(oursMap[path].Mode) == normalizeFileMode(baseMap[path].Mode) {
 				// Ours unchanged -- clean delete.
 				result.Files = append(result.Files, ThreeWayFileResult{
 					Path:       path,
@@ -261,7 +284,8 @@ func (r *Repo) threeWayTreeMerge(
 
 		case inBase && !inOurs && inTheirs:
 			// Deleted by ours.
-			if theirsMap[path].BlobHash == baseMap[path].BlobHash {
+			if theirsMap[path].BlobHash == baseMap[path].BlobHash &&
+				normalizeFileMode(theirsMap[path].Mode) == normalizeFileMode(baseMap[path].Mode) {
 				// Theirs unchanged -- keep deletion.
 				result.Files = append(result.Files, ThreeWayFileResult{
 					Path:       path,
@@ -414,4 +438,65 @@ func (r *Repo) stageMergeResult(result *ThreeWayMergeResult) error {
 		}
 	}
 	return nil
+}
+
+// stageSequencerConflicts stages clean changes from a paused cherry-pick, rebase,
+// or revert, removes cleanly deleted paths from staging, and records explicit
+// Conflict staging entries (base/ours/theirs) for every conflicted path so
+// --continue refuses to commit unresolved conflicts.
+func (r *Repo) stageSequencerConflicts(result *ThreeWayMergeResult, baseMap, oursMap, theirsMap map[string]TreeFileEntry) error {
+	var cleanPaths []string
+	var conflictFiles []ThreeWayFileResult
+	for _, f := range result.Files {
+		switch f.Status {
+		case "unchanged", "deleted":
+		case "conflict":
+			conflictFiles = append(conflictFiles, f)
+		default:
+			cleanPaths = append(cleanPaths, f.Path)
+		}
+	}
+	if len(cleanPaths) > 0 {
+		if err := r.Add(cleanPaths); err != nil {
+			return fmt.Errorf("stage clean paths: %w", err)
+		}
+	}
+
+	stg, err := r.ReadStaging()
+	if err != nil {
+		return fmt.Errorf("read staging: %w", err)
+	}
+	for _, p := range result.DeletedPaths {
+		delete(stg.Entries, p)
+	}
+	for _, cf := range conflictFiles {
+		absPath, err := r.safeWorktreePath(cf.Path)
+		if err != nil {
+			return err
+		}
+		info, err := os.Stat(absPath)
+		if err != nil {
+			return fmt.Errorf("stat conflicted file %q: %w", cf.Path, err)
+		}
+		data, err := ReadWorktreeFileSafe(r.RootDir, cf.Path, 0)
+		if err != nil {
+			return fmt.Errorf("read conflicted file %q: %w", cf.Path, err)
+		}
+		blobHash, err := r.Store.WriteBlob(&object.Blob{Data: data})
+		if err != nil {
+			return fmt.Errorf("write conflicted blob %q: %w", cf.Path, err)
+		}
+		entry := &StagingEntry{
+			Path:           cf.Path,
+			BlobHash:       blobHash,
+			EntityListHash: "",
+			Conflict:       true,
+			BaseBlobHash:   baseMap[cf.Path].BlobHash,
+			OursBlobHash:   oursMap[cf.Path].BlobHash,
+			TheirsBlobHash: theirsMap[cf.Path].BlobHash,
+		}
+		setStagingEntryStat(entry, info, normalizeFileMode(cf.Mode))
+		stg.Entries[cf.Path] = entry
+	}
+	return r.WriteStaging(stg)
 }

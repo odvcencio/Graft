@@ -369,14 +369,20 @@ func WriteKeypairFiles(path string, priv *HybridPrivateKey) error {
 		return fmt.Errorf("pqc: close public key: %w", err)
 	}
 
-	if err := os.Rename(pubTmpName, path+".pub"); err != nil {
+	// Install the private key BEFORE the public key so a failure or crash cannot
+	// leave a new public key paired with an older private key.
+	if err := os.Rename(privTmpName, path); err != nil {
 		_ = os.Remove(pubTmpName)
 		_ = os.Remove(privTmpName)
+		return fmt.Errorf("pqc: install private key: %w", err)
+	}
+	if err := os.Rename(pubTmpName, path+".pub"); err != nil {
+		_ = os.Remove(pubTmpName)
 		return fmt.Errorf("pqc: install public key: %w", err)
 	}
-	if err := os.Rename(privTmpName, path); err != nil {
-		_ = os.Remove(privTmpName)
-		return fmt.Errorf("pqc: install private key: %w", err)
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	return nil
 }
