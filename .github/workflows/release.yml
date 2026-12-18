@@ -105,7 +105,7 @@ jobs:
             -o "dist/${artifact}" ./cmd/graft
 
       - name: Upload binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: graft-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/*
@@ -169,7 +169,7 @@ jobs:
           subject-path: dist/*
 
       - name: Upload release metadata
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: graft-release-metadata-${{ github.run_id }}
           path: |
@@ -181,7 +181,7 @@ jobs:
 
       - name: Upload release check
         if: github.ref_type == 'tag'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: graft-release-check-${{ github.run_id }}
           path: release-check.json
